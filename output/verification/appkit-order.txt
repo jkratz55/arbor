@@ -1,0 +1,254 @@
+Release examples on local arm64 macOS, 27 December 2026 UTC. RSS at cycle boundaries in KiB. Reader excerpts include timing lines only.
+
+Stress before reuse
+BENCH_START
+Slow "full callback" wall=64.85 cpu=58.02 ms
+Heap in use 26930 KiB, reserved 92432 KiB, blocks 215582
+CYCLE 0 RSS 141008
+Heap in use 27960 KiB, reserved 96528 KiB, blocks 227615
+CYCLE 1 RSS 159488
+Heap in use 28252 KiB, reserved 96528 KiB, blocks 227918
+CYCLE 2 RSS 172080
+Heap in use 28318 KiB, reserved 96528 KiB, blocks 228136
+CYCLE 3 RSS 175552
+Heap in use 28540 KiB, reserved 96528 KiB, blocks 228497
+CYCLE 4 RSS 177072
+Heap in use 28625 KiB, reserved 96528 KiB, blocks 228809
+CYCLE 5 RSS 177776
+Heap in use 28634 KiB, reserved 100624 KiB, blocks 229018
+CYCLE 6 RSS 181744
+Heap in use 28672 KiB, reserved 100624 KiB, blocks 229414
+CYCLE 7 RSS 184832
+Heap in use 28700 KiB, reserved 100624 KiB, blocks 229718
+CYCLE 8 RSS 185408
+Heap in use 28694 KiB, reserved 100624 KiB, blocks 229917
+CYCLE 9 RSS 188496
+Heap in use 28723 KiB, reserved 100624 KiB, blocks 230279
+CYCLE 10 RSS 191936
+Heap in use 28754 KiB, reserved 100624 KiB, blocks 230531
+CYCLE 11 RSS 192992
+Heap in use 28768 KiB, reserved 100624 KiB, blocks 230815
+CYCLE 12 RSS 197024
+Heap in use 28797 KiB, reserved 100624 KiB, blocks 231231
+CYCLE 13 RSS 198512
+Heap in use 28801 KiB, reserved 100624 KiB, blocks 231442
+CYCLE 14 RSS 198800
+Heap in use 29004 KiB, reserved 100624 KiB, blocks 231865
+CYCLE 15 RSS 198928
+Heap in use 29006 KiB, reserved 104720 KiB, blocks 232072
+CYCLE 16 RSS 199456
+Heap in use 29021 KiB, reserved 104720 KiB, blocks 232344
+CYCLE 17 RSS 205904
+Heap in use 29035 KiB, reserved 104720 KiB, blocks 232669
+CYCLE 18 RSS 190272
+Heap in use 29063 KiB, reserved 104720 KiB, blocks 233069
+CYCLE 19 RSS 189824
+Heap in use 29073 KiB, reserved 104720 KiB, blocks 233365
+CYCLE 20 RSS 195088
+Heap in use 19519 KiB, reserved 102400 KiB, blocks 141526
+IDLE 1 RSS 189936
+Heap in use 19519 KiB, reserved 102400 KiB, blocks 141516
+IDLE 5 RSS 189936
+Heap in use 19486 KiB, reserved 102400 KiB, blocks 141438
+IDLE 15 RSS 189760
+external-save n=20 median=581.82 p95=625.35 max=649.20 ms
+find n=20 median=16.74 p95=17.68 max=22.35 ms
+first-patch n=1 median=48.09 p95=48.09 max=48.09 ms
+first-preview n=1 median=397.60 p95=397.60 max=397.60 ms
+first-status n=1 median=644.93 p95=644.93 max=644.93 ms
+history n=20 median=700.99 p95=710.24 max=731.59 ms
+scroll n=200 median=2.77 p95=4.37 max=4.82 ms
+tick n=1844 median=0.01 p95=7.36 max=64.84 ms
+tick-cpu n=1844 median=0.01 p95=7.36 max=58.02 ms
+warm-patch n=20 median=26.41 p95=26.92 max=27.50 ms
+warm-preview n=20 median=223.85 p95=286.36 max=288.96 ms
+warm-status n=20 median=447.15 p95=515.04 max=532.86 ms
+Completed AppKit wakeups 131
+Live tables 0, snapshots 0 in 41 recorded views
+Live changes editors 0, storage 0 in 21 observations
+Live description editors 0, storage 0 in 21 observations
+Retained history sample 19, UTF16 0, managers 1
+Live history editors 0, storage 1 in 20 observations
+Live inspector editors 0, storage 0 in 20 observations
+
+Medium with reuse
+BENCH_START
+Heap in use 21066 KiB, reserved 81920 KiB, blocks 168101
+CYCLE 0 RSS 130944
+Heap in use 22576 KiB, reserved 86016 KiB, blocks 178795
+CYCLE 1 RSS 141248
+Heap in use 22777 KiB, reserved 86016 KiB, blocks 179205
+CYCLE 2 RSS 149328
+Heap in use 22920 KiB, reserved 86016 KiB, blocks 179412
+CYCLE 3 RSS 149648
+Heap in use 23199 KiB, reserved 90112 KiB, blocks 179628
+CYCLE 4 RSS 149408
+Heap in use 23264 KiB, reserved 90112 KiB, blocks 179790
+CYCLE 5 RSS 149168
+Heap in use 23326 KiB, reserved 90112 KiB, blocks 179822
+CYCLE 6 RSS 148768
+Heap in use 23361 KiB, reserved 90112 KiB, blocks 180118
+CYCLE 7 RSS 150080
+Heap in use 23378 KiB, reserved 98304 KiB, blocks 180250
+CYCLE 8 RSS 150160
+Heap in use 23395 KiB, reserved 98304 KiB, blocks 180508
+CYCLE 9 RSS 149264
+Heap in use 23423 KiB, reserved 98304 KiB, blocks 180776
+CYCLE 10 RSS 150128
+Heap in use 23434 KiB, reserved 98304 KiB, blocks 180858
+CYCLE 11 RSS 150416
+Heap in use 23455 KiB, reserved 98304 KiB, blocks 181153
+CYCLE 12 RSS 150656
+Heap in use 23472 KiB, reserved 98304 KiB, blocks 181371
+CYCLE 13 RSS 149600
+Heap in use 23501 KiB, reserved 98304 KiB, blocks 181624
+CYCLE 14 RSS 150384
+Heap in use 23493 KiB, reserved 98304 KiB, blocks 181782
+CYCLE 15 RSS 150784
+Heap in use 23528 KiB, reserved 98304 KiB, blocks 182012
+CYCLE 16 RSS 150688
+Heap in use 23535 KiB, reserved 98304 KiB, blocks 182183
+CYCLE 17 RSS 149920
+Heap in use 23562 KiB, reserved 98304 KiB, blocks 182508
+CYCLE 18 RSS 150048
+Heap in use 23567 KiB, reserved 98304 KiB, blocks 182662
+CYCLE 19 RSS 150096
+Heap in use 23597 KiB, reserved 98304 KiB, blocks 182716
+CYCLE 20 RSS 151008
+Heap in use 23633 KiB, reserved 98304 KiB, blocks 183129
+CYCLE 21 RSS 151216
+Heap in use 23638 KiB, reserved 98304 KiB, blocks 183282
+CYCLE 22 RSS 150288
+Heap in use 23650 KiB, reserved 98304 KiB, blocks 183536
+CYCLE 23 RSS 151392
+Heap in use 23643 KiB, reserved 98304 KiB, blocks 183633
+CYCLE 24 RSS 150368
+Heap in use 23664 KiB, reserved 98304 KiB, blocks 183943
+CYCLE 25 RSS 151440
+Heap in use 23672 KiB, reserved 98304 KiB, blocks 184078
+CYCLE 26 RSS 151472
+Heap in use 23682 KiB, reserved 98304 KiB, blocks 184264
+CYCLE 27 RSS 151424
+Heap in use 23676 KiB, reserved 98304 KiB, blocks 184381
+CYCLE 28 RSS 151264
+Heap in use 23692 KiB, reserved 98304 KiB, blocks 184679
+CYCLE 29 RSS 150336
+Heap in use 23688 KiB, reserved 98304 KiB, blocks 184809
+CYCLE 30 RSS 151440
+Heap in use 19869 KiB, reserved 98304 KiB, blocks 141155
+IDLE 1 RSS 146416
+Heap in use 19904 KiB, reserved 98304 KiB, blocks 141144
+IDLE 5 RSS 146416
+Heap in use 19873 KiB, reserved 98304 KiB, blocks 141090
+IDLE 15 RSS 146304
+external-save n=30 median=322.25 p95=336.48 max=337.89 ms
+find n=30 median=16.69 p95=18.33 max=19.35 ms
+first-history n=1 median=156.68 p95=156.68 max=156.68 ms
+first-patch n=1 median=48.13 p95=48.13 max=48.13 ms
+first-status n=1 median=362.75 p95=362.75 max=362.75 ms
+history n=30 median=69.17 p95=74.06 max=156.68 ms
+scroll n=300 median=2.44 p95=3.47 max=6.76 ms
+tick n=1433 median=0.04 p95=17.00 max=56.66 ms
+tick-cpu n=1433 median=0.04 p95=16.55 max=55.34 ms
+warm-history n=29 median=69.10 p95=72.84 max=74.06 ms
+warm-patch n=30 median=25.42 p95=26.96 max=27.35 ms
+warm-status n=30 median=167.73 p95=184.79 max=186.74 ms
+Completed AppKit wakeups 186
+Live tables 0, snapshots 0 in 61 recorded views
+Live changes editors 0, storage 0 in 31 observations
+Live description editors 0, storage 0 in 31 observations
+Retained history sample 29, UTF16 0, managers 1
+Live history editors 0, storage 1 in 30 observations
+Live inspector editors 0, storage 0 in 30 observations
+
+Stress with reuse
+BENCH_START
+Heap in use 27058 KiB, reserved 84240 KiB, blocks 215903
+CYCLE 0 RSS 142432
+Heap in use 28544 KiB, reserved 92432 KiB, blocks 227989
+CYCLE 1 RSS 156528
+Heap in use 28870 KiB, reserved 92432 KiB, blocks 229317
+CYCLE 2 RSS 164752
+Heap in use 28976 KiB, reserved 92432 KiB, blocks 229623
+CYCLE 3 RSS 166336
+Heap in use 29133 KiB, reserved 92432 KiB, blocks 229956
+CYCLE 4 RSS 172992
+Heap in use 29204 KiB, reserved 92432 KiB, blocks 230128
+CYCLE 5 RSS 176880
+Heap in use 29221 KiB, reserved 92432 KiB, blocks 230437
+CYCLE 6 RSS 176880
+Heap in use 29247 KiB, reserved 92432 KiB, blocks 230766
+CYCLE 7 RSS 178320
+Heap in use 29286 KiB, reserved 92432 KiB, blocks 231063
+CYCLE 8 RSS 178816
+Heap in use 29321 KiB, reserved 92432 KiB, blocks 231423
+CYCLE 9 RSS 178496
+Heap in use 29357 KiB, reserved 92432 KiB, blocks 231754
+CYCLE 10 RSS 178896
+Heap in use 29358 KiB, reserved 92432 KiB, blocks 231947
+CYCLE 11 RSS 178896
+Heap in use 29379 KiB, reserved 92432 KiB, blocks 232291
+CYCLE 12 RSS 181824
+Heap in use 29390 KiB, reserved 92432 KiB, blocks 232554
+CYCLE 13 RSS 182000
+Heap in use 29401 KiB, reserved 92432 KiB, blocks 232836
+CYCLE 14 RSS 186176
+Heap in use 29420 KiB, reserved 92432 KiB, blocks 233135
+CYCLE 15 RSS 190800
+Heap in use 29429 KiB, reserved 92432 KiB, blocks 233374
+CYCLE 16 RSS 194112
+Heap in use 29454 KiB, reserved 96528 KiB, blocks 233746
+CYCLE 17 RSS 194112
+Heap in use 29467 KiB, reserved 96528 KiB, blocks 234068
+CYCLE 18 RSS 201760
+Heap in use 29480 KiB, reserved 96528 KiB, blocks 234361
+CYCLE 19 RSS 203104
+Heap in use 29494 KiB, reserved 96528 KiB, blocks 234649
+CYCLE 20 RSS 203040
+Heap in use 19822 KiB, reserved 94208 KiB, blocks 142002
+IDLE 1 RSS 197872
+Heap in use 19821 KiB, reserved 94208 KiB, blocks 141998
+IDLE 5 RSS 197872
+Heap in use 19790 KiB, reserved 94208 KiB, blocks 141944
+IDLE 15 RSS 183024
+external-save n=20 median=578.41 p95=597.76 max=615.11 ms
+find n=20 median=16.50 p95=17.22 max=19.59 ms
+first-history n=1 median=703.64 p95=703.64 max=703.64 ms
+first-patch n=1 median=48.57 p95=48.57 max=48.57 ms
+first-preview n=1 median=378.02 p95=378.02 max=378.02 ms
+first-status n=1 median=619.51 p95=619.51 max=619.51 ms
+history n=20 median=69.83 p95=70.86 max=703.64 ms
+scroll n=200 median=2.48 p95=4.18 max=8.18 ms
+tick n=1453 median=0.06 p95=8.19 max=55.56 ms
+tick-cpu n=1453 median=0.06 p95=8.13 max=54.52 ms
+warm-history n=19 median=69.77 p95=70.86 max=70.86 ms
+warm-patch n=20 median=26.16 p95=27.99 max=29.33 ms
+warm-preview n=20 median=223.59 p95=254.41 max=255.04 ms
+warm-status n=20 median=440.11 p95=483.06 max=484.89 ms
+Completed AppKit wakeups 116
+Live tables 0, snapshots 0 in 41 recorded views
+Live changes editors 0, storage 0 in 21 observations
+Live description editors 0, storage 0 in 21 observations
+Retained history sample 19, UTF16 0, managers 1
+Live history editors 0, storage 1 in 20 observations
+Live inspector editors 0, storage 0 in 20 observations
+
+Release reader medium
+Git CLI order and parents n=5 median=118.4ms p95=122.8ms
+Git CLI order, parents and metadata n=5 median=122.0ms p95=122.5ms
+Git CLI known order with parents and metadata n=5 median=10.8ms p95=11.2ms
+First history 200 n=1 median=121.9ms p95=121.9ms
+Git CLI status n=30 median=127.3ms p95=170.0ms
+Arbor snapshot n=30 median=186.3ms p95=227.0ms
+Repeat history 200 n=30 median=10.0ms p95=11.0ms
+100 KiB diff n=30 median=9.0ms p95=9.9ms
+
+Release reader stress
+Git CLI order and parents n=5 median=699.0ms p95=738.2ms
+Git CLI order, parents and metadata n=5 median=703.5ms p95=710.8ms
+Git CLI known order with parents and metadata n=5 median=10.9ms p95=18.1ms
+First history 200 n=1 median=667.6ms p95=667.6ms
+Git CLI status n=5 median=374.7ms p95=376.4ms
+Arbor snapshot n=5 median=538.0ms p95=564.5ms
+Repeat history 200 n=5 median=10.3ms p95=13.1ms
+100 KiB diff n=5 median=12.2ms p95=14.3ms

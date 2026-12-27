@@ -1,0 +1,25 @@
+Arbor 0.1.0 · Release Git reader · 27 December 2026 UTC
+
+medium
+running 1 test
+git: warning: confstr() failed with code 5: couldn't get path of DARWIN_USER_TEMP_DIR; using /tmp instead
+First history 200 n=1 median=116.1ms p95=116.1ms
+Git CLI status n=30 median=84.5ms p95=89.7ms
+Arbor snapshot n=30 median=138.5ms p95=145.7ms
+Repeat history 200 n=30 median=8.5ms p95=10.1ms
+100 KiB diff n=30 median=7.7ms p95=8.6ms
+test scaled_reader ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.99s
+
+stress
+running 1 test
+git: warning: confstr() failed with code 5: couldn't get path of DARWIN_USER_TEMP_DIR; using /tmp instead
+First history 200 n=1 median=612.0ms p95=612.0ms
+Git CLI status n=5 median=291.6ms p95=293.2ms
+Arbor snapshot n=5 median=437.7ms p95=448.1ms
+Repeat history 200 n=5 median=9.5ms p95=10.8ms
+100 KiB diff n=5 median=10.6ms p95=11.6ms
+test scaled_reader ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 26.31s

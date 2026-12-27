@@ -1,0 +1,15 @@
+Reader with nested rule checks. Medium followed by stress, with other validation processes active.
+git: warning: confstr() failed with code 5: couldn't get path of DARWIN_USER_TEMP_DIR; using /tmp instead
+First history 200 n=1 median=163.7ms p95=163.7ms
+Git CLI status n=30 median=70.9ms p95=103.1ms
+Arbor snapshot n=30 median=120.3ms p95=167.4ms
+Repeat history 200 n=30 median=11.4ms p95=15.0ms
+100 KiB diff n=30 median=10.3ms p95=13.7ms
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.52s
+git: warning: confstr() failed with code 5: couldn't get path of DARWIN_USER_TEMP_DIR; using /tmp instead
+First history 200 n=1 median=741.1ms p95=741.1ms
+Git CLI status n=5 median=334.5ms p95=436.5ms
+Arbor snapshot n=5 median=469.5ms p95=575.1ms
+Repeat history 200 n=5 median=15.7ms p95=18.7ms
+100 KiB diff n=5 median=16.4ms p95=22.4ms
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 33.80s

@@ -1,0 +1,9 @@
+Arbor 0.1.0 | macOS arm64 | Apple Git 2.54.0 | 27 December 2026 UTC
+Regression checks with temporary repositories
+
+cargo test --release --offline --locked -p arbor-git --test local missing_index_
+cargo test --offline --locked -p arbor-git --test local missing_index_   (ten runs)
+
+PASS  missing_index_and_intentional_empty_index_have_the_same_entries  release 1/1  debug 10/10
+PASS  missing_index_cannot_commit_apparent_deletions_or_restage_the_checkout  release 1/1  debug 10/10
+PASS  missing_index_in_a_linked_checkout_is_independent_of_the_main_index  release 1/1  debug 10/10

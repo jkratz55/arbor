@@ -1,0 +1,11 @@
+Arbor 0.1.0 | macOS arm64 | Apple Git 2.54.0 | 27 December 2026 UTC
+Commit approval and verification in isolated Git fixtures
+
+cargo test --offline --locked -p arbor-git --test local -- prepared_tree_checks post_commit_index_loss transient_index_during_tree intent_to_add_
+Ran ten times in the test profile and once with --release.
+
+PASS  intent_to_add_becoming_an_empty_file_invalidates_commit_approval  release 1/1  debug 10/10
+PASS  intent_to_add_empty_file_can_be_staged_and_committed_explicitly  release 1/1  debug 10/10
+PASS  post_commit_index_loss_preserves_observed_tip_without_success_or_retry  release 1/1  debug 10/10
+PASS  prepared_tree_checks_the_live_index_after_final_validation  release 1/1  debug 10/10
+PASS  transient_index_during_tree_capture_cannot_authorize_hook_additions  release 1/1  debug 10/10

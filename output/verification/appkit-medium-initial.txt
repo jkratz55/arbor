@@ -1,0 +1,106 @@
+--first
+BENCH_START
+first-status n=1 median=329.66 p95=329.66 max=329.66 ms
+tick n=5 median=0.02 p95=50.93 max=50.93 ms
+Live tables 0, snapshots 0 in 0 recorded views including current checkout
+RSS peak 115040 children peak 0 count 0
+--first
+BENCH_START
+first-status n=1 median=429.57 p95=429.57 max=429.57 ms
+tick n=8 median=0.01 p95=53.22 max=53.22 ms
+Live tables 0, snapshots 0 in 0 recorded views including current checkout
+RSS peak 114480 children peak 7648 count 1
+--first
+BENCH_START
+first-status n=1 median=294.15 p95=294.15 max=294.15 ms
+tick n=4 median=0.11 p95=52.35 max=52.35 ms
+Live tables 0, snapshots 0 in 0 recorded views including current checkout
+RSS peak 114784 children peak 0 count 0
+--first
+BENCH_START
+first-status n=1 median=392.17 p95=392.17 max=392.17 ms
+tick n=7 median=0.01 p95=51.07 max=51.07 ms
+Live tables 0, snapshots 0 in 0 recorded views including current checkout
+RSS peak 114064 children peak 7664 count 1
+--first
+BENCH_START
+first-status n=1 median=295.50 p95=295.50 max=295.50 ms
+tick n=4 median=0.11 p95=52.18 max=52.18 ms
+Live tables 0, snapshots 0 in 0 recorded views including current checkout
+RSS peak 115008 children peak 0 count 0
+medium
+BENCH_START
+Heap in use 17078 KiB, reserved 77824 KiB, blocks 134899
+CYCLE 0 RSS 94272
+Heap in use 18582 KiB, reserved 81920 KiB, blocks 147340
+CYCLE 1 RSS 134272
+Heap in use 19021 KiB, reserved 81920 KiB, blocks 150042
+CYCLE 2 RSS 135008
+Heap in use 19444 KiB, reserved 81920 KiB, blocks 152873
+CYCLE 3 RSS 135584
+Heap in use 19855 KiB, reserved 81920 KiB, blocks 155753
+CYCLE 4 RSS 135648
+Heap in use 20236 KiB, reserved 86016 KiB, blocks 158712
+CYCLE 5 RSS 135872
+Heap in use 20657 KiB, reserved 86016 KiB, blocks 161652
+CYCLE 6 RSS 135984
+Heap in use 21011 KiB, reserved 86016 KiB, blocks 164546
+CYCLE 7 RSS 136560
+Heap in use 21401 KiB, reserved 86016 KiB, blocks 167611
+CYCLE 8 RSS 136688
+Heap in use 21698 KiB, reserved 86016 KiB, blocks 170176
+CYCLE 9 RSS 137296
+Heap in use 22054 KiB, reserved 86016 KiB, blocks 173134
+CYCLE 10 RSS 137744
+Heap in use 22358 KiB, reserved 86016 KiB, blocks 175713
+CYCLE 11 RSS 137728
+Heap in use 22718 KiB, reserved 86016 KiB, blocks 178808
+CYCLE 12 RSS 138512
+Heap in use 23101 KiB, reserved 86016 KiB, blocks 181761
+CYCLE 13 RSS 138832
+Heap in use 23465 KiB, reserved 90112 KiB, blocks 184578
+CYCLE 14 RSS 138976
+Heap in use 23782 KiB, reserved 90112 KiB, blocks 187317
+CYCLE 15 RSS 139888
+Heap in use 24232 KiB, reserved 90112 KiB, blocks 190246
+CYCLE 16 RSS 139840
+Heap in use 24618 KiB, reserved 90112 KiB, blocks 193247
+CYCLE 17 RSS 140240
+Heap in use 25012 KiB, reserved 90112 KiB, blocks 196068
+CYCLE 18 RSS 140272
+Heap in use 25364 KiB, reserved 90112 KiB, blocks 199008
+CYCLE 19 RSS 140624
+Heap in use 25713 KiB, reserved 94208 KiB, blocks 201900
+CYCLE 20 RSS 141344
+Heap in use 26100 KiB, reserved 94208 KiB, blocks 204800
+CYCLE 21 RSS 141856
+Heap in use 26445 KiB, reserved 94208 KiB, blocks 207455
+CYCLE 22 RSS 142160
+Heap in use 26830 KiB, reserved 94208 KiB, blocks 210497
+CYCLE 23 RSS 142944
+Heap in use 27112 KiB, reserved 102400 KiB, blocks 212832
+CYCLE 24 RSS 139968
+Heap in use 27484 KiB, reserved 102400 KiB, blocks 215772
+CYCLE 25 RSS 141296
+Heap in use 27781 KiB, reserved 102400 KiB, blocks 218302
+CYCLE 26 RSS 141856
+Heap in use 28116 KiB, reserved 102400 KiB, blocks 220949
+CYCLE 27 RSS 142272
+Heap in use 28414 KiB, reserved 102400 KiB, blocks 223753
+CYCLE 28 RSS 142608
+Heap in use 28776 KiB, reserved 102400 KiB, blocks 226360
+CYCLE 29 RSS 142848
+Heap in use 29091 KiB, reserved 102400 KiB, blocks 229114
+CYCLE 30 RSS 143440
+external-save n=30 median=431.22 p95=862.87 max=863.11 ms
+find n=30 median=15.47 p95=65.75 max=69.22 ms
+first-patch n=1 median=34.15 p95=34.15 max=34.15 ms
+first-status n=1 median=394.19 p95=394.19 max=394.19 ms
+history n=30 median=166.14 p95=306.59 max=313.40 ms
+scroll n=300 median=2.25 p95=10.75 max=12.38 ms
+tick n=1000 median=0.20 p95=35.13 max=189.61 ms
+warm-patch n=30 median=35.15 p95=230.09 max=256.91 ms
+warm-status n=30 median=255.00 p95=872.53 max=899.21 ms
+Live tables 0, snapshots 1 in 60 recorded views including current checkout
+RSS peak 151824 children peak 44896 count 3
+First starts [329.66, 429.57, 294.15, 392.17, 295.5] median 329.66 p95 429.57

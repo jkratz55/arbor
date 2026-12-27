@@ -1,0 +1,940 @@
+use crate::{Runner, runner::MIB, verify};
+use anyhow::{Context, Result, bail, ensure};
+use arbor_app::{
+    Cancellation,
+    operations::{Action, Backup, CommitMismatch, GitWrite, Plan, Receipt},
+    store::Store,
+};
+use arbor_domain::{
+    Checkout, Head, Oid, Operation, RepoPath, Side, Snapshot,
+    patch::{Comparison, Patch},
+};
+use std::{
+    ffi::OsStr,
+    fs,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    path::Path,
+    sync::Arc,
+};
+
+pub(crate) fn disk(repo: &Checkout, path: &RepoPath) -> Result<[u8; 32]> {
+    Ok(disk_info(repo, path)?.0)
+}
+pub(crate) fn disk_info(
+    repo: &Checkout,
+    path: &RepoPath,
+) -> Result<([u8; 32], Option<arbor_domain::patch::FileInfo>)> {
+    let root = &repo.root.canonical;
+    let file = root.join(OsStr::from_bytes(path.bytes()));
+    let mut parent = root.clone();
+    for part in file
+        .parent()
+        .context("Missing parent")?
+        .strip_prefix(root)?
+    {
+        parent.push(part);
+        match parent.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(([0; 32], None)),
+            other => ensure!(
+                other?.is_dir() && !parent.join(".git").try_exists()?,
+                "Nested repository or symbolic directory"
+            ),
+        }
+    }
+    let meta = match file.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(([0; 32], None)),
+        r => r?,
+    };
+    let mut hash = blake3::Hasher::new();
+    hash.update(&meta.mode().to_le_bytes());
+    if meta.is_symlink() {
+        hash.update(file.read_link()?.as_os_str().as_bytes());
+    } else {
+        ensure!(
+            meta.is_file(),
+            "Only regular files and symlinks can be staged"
+        );
+        hash.update_reader(fs::File::open(file)?)?;
+    }
+    let info = arbor_domain::patch::FileInfo::Worktree {
+        bytes: meta.len(),
+        permissions: meta.mode() & 0o7777,
+        link: meta.is_symlink(),
+    };
+    Ok((*hash.finalize().as_bytes(), Some(info)))
+}
+
+/// An ignored file or an inaccessible parent can be invisible in a clean
+/// status. Check the actual additions, including destinations of renames.
+fn check_destinations<'a>(
+    repo: &Arc<Checkout>,
+    action: &'static str,
+    token: &Cancellation,
+    additions: impl IntoIterator<Item = &'a RepoPath>,
+) -> Result<()> {
+    let mut paths = Vec::new();
+    let mut count = 0;
+    for path in additions {
+        ensure!(!token.canceled(), "Canceled");
+        if !files::vacant(repo, path).unwrap_or(false) {
+            count += 1;
+            if paths.len() < 100 {
+                paths.push(path.clone());
+            }
+        }
+    }
+    if count > 0 {
+        return Err(arbor_app::operations::CheckoutObstruction {
+            repo: repo.clone(),
+            action,
+            count,
+            paths,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+struct Transaction<'a> {
+    git: &'a Runner,
+    store: &'a dyn Store,
+    plan: &'a Plan,
+    id: i64,
+    token: Cancellation,
+    running: bool,
+    backups: Vec<arbor_app::operations::ProtectedFile>,
+    protected_refs: Vec<(String, Oid)>,
+    saved_resolution: Option<resolution::Saved>,
+    published_index: Option<(stage::Published, [u8; 32])>,
+    pending_commit: Option<Arc<commit::Expected>>,
+    verified_head: Option<Head>,
+    verified_pause: Option<Box<Snapshot>>,
+    diverged: Option<Arc<Snapshot>>,
+    replay: Option<arbor_app::replay::Replay>,
+}
+impl GitWrite for Runner {
+    async fn execute(&self, plan: Plan, store: Arc<dyn Store>) -> Result<Receipt> {
+        ensure!(
+            !plan.expected.repo.bare,
+            "Bare repositories are read-only. Open a working checkout to make changes."
+        );
+        let (id, lease) = store.begin(&plan)?;
+        let writer = self.for_write(lease);
+        let mut tx = Transaction {
+            git: &writer,
+            store: &*store,
+            plan: &plan,
+            id,
+            token: plan.cancel.clone(),
+            running: false,
+            backups: vec![],
+            protected_refs: vec![],
+            saved_resolution: None,
+            published_index: None,
+            pending_commit: None,
+            verified_head: None,
+            verified_pause: None,
+            diverged: None,
+            replay: None,
+        };
+        let mut result = Box::pin(tx.apply()).await;
+        let cleanup_deferred = result.is_ok()
+            && !tx.token.canceled()
+            && plan.expected.operation == Operation::Idle
+            // Unrecorded recovery is an inspection and preservation flow.
+            // Leave all other evidence untouched, even if past its deadline.
+            && !matches!(plan.action, Action::PreserveCommit(..))
+            && tx.expire().await.is_err();
+        let mut after = None;
+        let mut phase = "Failed";
+        let mut changed_tip = None;
+        if tx.running {
+            store.phase(id, "Reconciling", None, false)?;
+            // Observe with a fresh token even if the user stopped the original process.
+            let current = writer
+                .snapshot(plan.expected.repo.clone(), &Cancellation::default())
+                .await;
+            if let Ok(s) = &current {
+                after = s.status.head.as_ref().and_then(Head::oid).cloned();
+                if let Some(expected) = &tx.pending_commit
+                    && result.as_ref().is_err_and(|e| !e.is::<CommitMismatch>())
+                    && s.status.head != plan.expected.status.head
+                {
+                    // A fresh read may describe a peer's commit. Even an
+                    // exact match is an observation, never proof of success.
+                    let observed = match &s.status.head {
+                        Some(Head::Attached(branch, id)) => Some((branch.as_slice(), id)),
+                        Some(Head::Detached(id)) => Some((&[][..], id)),
+                        _ => None,
+                    };
+                    let check = if let Some((branch, id)) = observed {
+                        tx.compare_commit(expected, branch, id, &Cancellation::default(), false)
+                            .await
+                    } else {
+                        Err(anyhow::anyhow!("No current commit"))
+                    };
+                    match check {
+                        Err(error) if error.is::<CommitMismatch>() => result = Err(error),
+                        other => {
+                            let detail = if s.operation == Operation::MissingIndex {
+                                Operation::MISSING_INDEX_REASON
+                            } else if other.is_ok() {
+                                "The observed tree matches the staged files you approved."
+                            } else {
+                                "Arbor could not verify the current commit."
+                            };
+                            changed_tip = Some(format!(
+                                "HEAD changed. {detail} Another tool may have moved the branch.\n\nCheck History and Activity #{id} before trying again."
+                            ));
+                        }
+                    }
+                }
+            }
+            if result.is_ok()
+                && let Err(error) = tx.verify_backups(&Cancellation::default()).await
+            {
+                result=Err(error.context("The operation ran, but its backup could not be verified. Check Recovery and Git before continuing."));
+            }
+            if result.is_ok()
+                && let Some((published, digest)) = &tx.published_index
+            {
+                let check=current.as_ref().map_err(|_|anyhow::anyhow!("Could not confirm the final index. Refresh and inspect all staged files."))
+                    .and_then(|now|published.check(&plan.expected,now,digest));
+                if let Err(error) = check {
+                    result = Err(error);
+                }
+            }
+            let missing_index = current
+                .as_ref()
+                .is_ok_and(|s| s.operation == Operation::MissingIndex);
+            phase = if missing_index {
+                // The last observation cannot confirm a usable checkout.
+                // In particular, this is not a resumable sequence.
+                tx.diverged = None;
+                "Uncertain"
+            } else if let Some(stop) = tx.verified_pause.as_deref() {
+                if result.is_ok() && current.as_ref().ok() == Some(stop) {
+                    "Paused"
+                } else {
+                    "Uncertain"
+                }
+            } else if let Some(expected) = &tx.verified_head
+                && !current.as_ref().is_ok_and(|s| {
+                    s.status.head.as_ref() == Some(expected) && s.operation == Operation::Idle
+                })
+            {
+                "Uncertain"
+            } else if let Some(replay) = &tx.replay
+                && let Some(expected) = replay.result()
+                && !current.as_ref().is_ok_and(|now| {
+                    now.status.head.as_ref()
+                        == Some(&Head::Attached(replay.branch.clone(), expected.clone()))
+                        && now.operation == Operation::Idle
+                })
+            {
+                "Uncertain"
+            } else if result.is_ok()
+                && current
+                    .as_ref()
+                    .is_ok_and(|s| s.operation != Operation::Idle)
+            {
+                "Paused"
+            } else if result.is_ok()
+                && let Some(diverged) = &tx.diverged
+            {
+                if current.as_ref().ok() == Some(diverged.as_ref()) {
+                    "Fetched"
+                } else {
+                    tx.diverged = None;
+                    "Uncertain"
+                }
+            } else if result.is_ok() && current.is_ok() {
+                "Applied"
+            } else {
+                "Uncertain"
+            };
+            if phase == "Uncertain"
+                && let Ok(summary) = &mut result
+            {
+                let issue = if missing_index {
+                    Operation::MISSING_INDEX_REASON
+                } else {
+                    "Arbor could not confirm the final repository state."
+                };
+                *summary = format!(
+                    "{issue}\n\nThe operation may already have taken effect. Check Activity #{id} and History before retrying."
+                );
+            }
+        }
+        if plan.cancel.canceled() && result.is_err() {
+            phase = if tx.running {
+                "Interrupted"
+            } else {
+                "Canceled"
+            };
+        }
+        store.phase(id, phase, after.as_ref(), true)?;
+        if let Some(saved) = &tx.saved_resolution
+            && let Err(error) = result.as_ref()
+        {
+            return Err(tx.resolution_stop(saved, error).await.into());
+        }
+        // A paused merge, a failed journal receipt or an ambiguous write must
+        // retain the message. Never turn cleanup trouble into a Git retry.
+        if phase == "Applied"
+            && tx.verified_head.is_some()
+            && let Some(record) = plan
+                .reviewed_message
+                .as_deref()
+                .filter(|v| v.matches(&plan))
+            && let Ok(summary) = &mut result
+            && store
+                .message(
+                    &plan.expected.repo,
+                    arbor_app::message::Request::Retire(record.clone()),
+                )
+                .is_err()
+        {
+            summary.push_str(
+                " The saved draft could not be cleared. Do not repeat the Git operation.",
+            );
+        }
+        if let Some(summary) = changed_tip {
+            debug_assert!(matches!(phase, "Uncertain" | "Interrupted"));
+            result = Ok(summary);
+        } else if phase == "Interrupted"
+            && !result.as_ref().is_err_and(|e| e.is::<CommitMismatch>())
+        {
+            bail!(
+                "Operation stopped. Local or remote changes may have been applied. Check Activity, refresh the checkout and use Verify Remote on the Activity entry before retrying a push."
+            )
+        }
+        match result {
+            Ok(summary) => Ok(Receipt {
+                paused: phase == "Paused",
+                cleanup_deferred,
+                committed: if phase == "Applied"
+                    && (matches!(
+                        plan.action,
+                        Action::CommitIndex { .. }
+                            | Action::Commit { .. }
+                            | Action::Amend { .. }
+                            | Action::Integrate(arbor_app::operations::Integration::Apply(_))
+                    ) || (matches!(
+                        plan.action,
+                        Action::Integrate(arbor_app::operations::Integration::Continue)
+                    ) && matches!(
+                        plan.expected.operation,
+                        Operation::CherryPick | Operation::Revert | Operation::Merge
+                    ))) {
+                    tx.verified_head.as_ref().and_then(Head::oid).cloned()
+                } else {
+                    None
+                },
+                observed_head: after.filter(|_| matches!(phase, "Uncertain" | "Interrupted")),
+                id,
+                action: plan.action.title(),
+                summary,
+                verified: matches!(phase, "Applied" | "Paused" | "Fetched"),
+                diverged: tx.diverged,
+                replay: tx.replay,
+            }),
+            Err(error) if error.is::<CommitMismatch>() => Err(error),
+            Err(error)
+                if tx.running
+                    && matches!(
+                        &plan.action,
+                        Action::Replace { .. }
+                            | Action::PublishTag(..)
+                            | Action::Transfer(arbor_app::operations::RemotePlan {
+                                kind: arbor_app::operations::Transfer::Publish
+                                    | arbor_app::operations::Transfer::Push,
+                                ..
+                            })
+                    ) =>
+            {
+                bail!(
+                    "{error}\nIn Activity select #{id} and choose Verify Remote before trying again."
+                )
+            }
+            Err(error) if tx.running => {
+                bail!("{error}\nCheck Activity and the current repository state before retrying.")
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl Transaction<'_> {
+    fn root(&self) -> &Path {
+        &self.plan.expected.repo.root.canonical
+    }
+    async fn read(&self, args: &[impl AsRef<OsStr>]) -> Result<Vec<u8>> {
+        self.git.read(self.root(), args, &self.token).await
+    }
+    async fn current(&self) -> Result<Snapshot> {
+        self.git
+            .snapshot(self.plan.expected.repo.clone(), &self.token)
+            .await
+    }
+    async fn validate(&self) -> Result<()> {
+        let s = &self.plan.expected;
+        ensure!(
+            s.operation != Operation::MissingIndex,
+            "{}",
+            Operation::MISSING_INDEX_REASON
+        );
+        ensure!(
+            !s.repo.bare
+                && match self.plan.action {
+                    Action::Resolve(..) | Action::ResolveFile(..) => s.resolution_allowed(),
+                    Action::Integrate(..) =>
+                        s.operation == Operation::Idle || s.resolution_allowed(),
+                    _ => s.operation == Operation::Idle,
+                },
+            "Finish the current Git operation before making changes."
+        );
+        ensure!(
+            self.plan.issued.elapsed().as_secs() < 300,
+            "Approval expired. Review again."
+        );
+        let now = self.current().await?;
+        ensure!(
+            now.operation != Operation::MissingIndex,
+            "{}",
+            Operation::MISSING_INDEX_REASON
+        );
+        ensure!(
+            now.features.conversion_rules == s.features.conversion_rules,
+            "Git file conversion rules changed. Refresh and review again."
+        );
+        ensure!(
+            now.status.head == s.status.head
+                && now.index == s.index
+                && now.staged_paths == s.staged_paths
+                && now.features == s.features
+                && now.operation == s.operation
+                && now.sequence == s.sequence
+                && now.rebase_stop == s.rebase_stop
+                && now.refs == s.refs,
+            "HEAD, references or index changed. Refresh and review again."
+        );
+        use arbor_app::operations::Integration;
+        // Merge uses --no-ff. Skipping a paused step can also create a
+        // commit as Git resumes the sequence. Abort must remain available.
+        let can_commit = match &self.plan.action {
+            Action::CommitIndex { .. }
+            | Action::Commit { .. }
+            | Action::Amend { .. }
+            | Action::Rebase(_)
+            | Action::Integrate(Integration::Apply(_) | Integration::Merge(_)) => true,
+            Action::Integrate(Integration::Continue | Integration::Skip) => matches!(
+                s.operation,
+                Operation::Merge | Operation::CherryPick | Operation::Revert | Operation::Rebase
+            ),
+            _ => false,
+        };
+        if can_commit {
+            ensure!(
+                s.identity.is_some() && s.identity == now.identity,
+                "The commit identity or signing settings changed or are unavailable. Check Git Settings and review again."
+            );
+        }
+        if !matches!(
+            self.plan.action,
+            Action::CommitIndex { .. } | Action::Commit { .. }
+        ) {
+            ensure!(
+                now.status == s.status,
+                "Working copy changed. Refresh and review again."
+            );
+        }
+        Ok(())
+    }
+    async fn run(&self, args: &[impl AsRef<OsStr>], input: &[u8]) -> Result<Vec<u8>> {
+        self.run_with(self.git, args, input).await
+    }
+    async fn run_with(
+        &self,
+        git: &Runner,
+        args: &[impl AsRef<OsStr>],
+        input: &[u8],
+    ) -> Result<Vec<u8>> {
+        verify(&self.plan.expected.repo)?;
+        git.run(self.root(), args, input, &self.token, 2 * MIB, false)
+            .await?
+            .success()
+    }
+    fn protect_file(&mut self, path: &RepoPath, mode: u32, data: &[u8]) -> Result<i64> {
+        let proof = self
+            .store
+            .protect(
+                &self.plan.expected.repo,
+                Backup {
+                    operation: self.id,
+                    path,
+                    mode,
+                    data,
+                },
+            )
+            .map_err(|error| {
+                if data.len() > 32 * MIB {
+                    return error;
+                }
+                anyhow::Error::new(arbor_app::operations::BackupStop {
+                    repo: self.plan.expected.repo.clone(),
+                    operation: self.id,
+                    action: self.plan.action.title(),
+                    path: path.clone(),
+                    staged: matches!(self.plan.action, Action::Stage { .. } | Action::Batch(..)),
+                    data: Arc::from(data),
+                    reason: error.to_string(),
+                })
+            })?;
+        let id = proof.id;
+        self.backups.push(proof);
+        Ok(id)
+    }
+    async fn verify_backups(&self, token: &Cancellation) -> Result<()> {
+        use arbor_app::GitRead;
+        let repo = &self.plan.expected.repo;
+        if !self.protected_refs.is_empty() {
+            let actual = self
+                .git
+                .recovery_refs(repo, token)
+                .await
+                .context("Cannot check the recovery refs. Inspect Recovery.")?;
+            for (name, object) in &self.protected_refs {
+                ensure!(
+                    actual.get(name.as_bytes()).and_then(|item| item.direct()) == Some(object),
+                    "The recovery ref changed or is missing. Check Recovery before continuing."
+                );
+            }
+        }
+        if !self.backups.is_empty() || !self.protected_refs.is_empty() {
+            self.store
+                .verify_backups(repo, self.id, &self.backups, &self.protected_refs)
+                .context(
+                    "Cannot verify the backup. Check Recovery and save your changes separately.",
+                )?;
+        }
+        Ok(())
+    }
+    async fn ready(&mut self) -> Result<()> {
+        self.ready_checked(|| Ok(())).await
+    }
+    /// Run the last disk check after observing Git and validating backups.
+    /// A mismatch here is still a refusal, not a started mutation.
+    async fn ready_checked(&mut self, check: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.validate().await?;
+        self.verify_backups(&self.token).await?;
+        check()?;
+        self.mark_running()
+    }
+    fn mark_running(&mut self) -> Result<()> {
+        self.store.phase(self.id, "Running", None, false)?;
+        self.running = true;
+        Ok(())
+    }
+    async fn apply(&mut self) -> Result<String> {
+        self.validate().await?;
+        let s = &self.plan.expected;
+        let ambiguous = match &self.plan.action {
+            Action::Resolve(c, _) => s.features.aliases.contains(&c.change.path),
+            Action::ResolveFile(c, _) => s.features.aliases.contains(&c.change.path),
+            Action::Discard(p) => {
+                matches!(&p.comparison, Comparison::Change(c) if s.features.aliases.contains(&c.path))
+            }
+            Action::Stash(
+                arbor_app::operations::StashAction::Save(_)
+                | arbor_app::operations::StashAction::Apply(..),
+            ) => !s.features.aliases.is_empty(),
+            _ => false,
+        };
+        ensure!(!ambiguous, "{}", arbor_domain::Features::PATH_ALIAS);
+        let head = s.status.head.as_ref().context("Missing HEAD")?;
+        let tip = head.oid();
+        self.store.phase(self.id, "Protecting", None, false)?;
+        match &self.plan.action {
+            Action::Reference(op) => self.reference(op).await,
+            Action::Track {
+                local,
+                upstream,
+                tip,
+                checkout,
+            } => self.track(local, upstream, tip, *checkout).await,
+            Action::RestoreStash { operation, object } => {
+                self.restore_stash(*operation, object).await
+            }
+            Action::RestoreTag(id, name) => self.restore_tag(*id, name).await,
+            Action::Rebase(series) => self.rebase(series).await,
+            Action::Restore(id) => self.restore(*id).await,
+            Action::PreserveCommit(source, name) => self.preserve(source, name).await,
+            Action::RemoveBackup(id) => self.remove(*id).await,
+            Action::PublishTag(name, id, remote, url) => {
+                self.publish_tag(name, id, remote, url).await
+            }
+            Action::Integrate(step) => self.integrate(step).await,
+            Action::Transfer(plan) => {
+                ensure!(
+                    plan.kind != arbor_app::operations::Transfer::Replace,
+                    "Separate approval required."
+                );
+                self.transfer(plan).await
+            }
+            Action::Replace {
+                plan,
+                review,
+                personal_ref,
+            } => {
+                ensure!(
+                    plan.kind == arbor_app::operations::Transfer::Replace
+                        && *personal_ref == format!("refs/heads/{}", plan.target),
+                    "The personal destination was not explicitly approved."
+                );
+                ensure!(
+                    self.git.inspect_replace(s, plan, &self.token).await? == **review,
+                    "Remote default or displaced commits changed. Inspect again."
+                );
+                self.transfer(plan).await
+            }
+            Action::ResolveFile(conflict, choice) => self.resolve_file(conflict, *choice).await,
+            Action::Resolve(conflict, result) => self.resolve(conflict, result).await,
+            Action::Tree(op) => self.tree_action(op).await,
+            Action::Stash(op) => self.stash_action(op).await,
+            Action::Stage { patch, selection } => {
+                self.stage(std::slice::from_ref(patch), selection).await
+            }
+            Action::Batch(patches) => self.stage(patches, &[]).await,
+            Action::Setting {
+                global,
+                key,
+                before,
+                value,
+            } => self.setting(*global, key, before, value).await,
+            Action::Discard(patch) => self.discard(patch).await,
+            Action::CommitIndex { message }
+            | Action::Commit { message, .. }
+            | Action::Amend { message, .. } => {
+                let amend = matches!(self.plan.action, Action::Amend { .. });
+                ensure!(
+                    !matches!(head, Head::Detached(_)),
+                    "Create a branch before committing."
+                );
+                ensure!(
+                    message
+                        .lines()
+                        .next()
+                        .is_some_and(|line| !line.trim().is_empty())
+                        && !message.contains('\0'),
+                    "Enter a commit message."
+                );
+                ensure!(
+                    amend || s.status.changes.iter().any(|c| c.side == Side::Staged),
+                    "Stage changes before committing."
+                );
+                let staged = self
+                    .git
+                    .patch(&s.repo, Comparison::Staged, &self.token)
+                    .await?;
+                match &self.plan.action {
+                    Action::CommitIndex { .. } => ensure!(
+                        staged.limitation.is_none(),
+                        "Some staged contents are unavailable. Open Review Staged and inspect the affected files before committing."
+                    ),
+                    Action::Commit { reviewed, .. } | Action::Amend { reviewed, .. } => ensure!(
+                        reviewed.comparison == Comparison::Staged
+                            && (!amend || reviewed.limitation.is_none())
+                            && &staged == reviewed.as_ref(),
+                        "The staged preview changed. Review the current index before committing."
+                    ),
+                    _ => unreachable!(),
+                }
+                if !amend {
+                    let delta = self
+                        .git
+                        .run(
+                            self.root(),
+                            &[
+                                "diff",
+                                "--cached",
+                                "--quiet",
+                                "--exit-code",
+                                "--no-ext-diff",
+                                "--no-textconv",
+                                "--ignore-submodules=none",
+                                "--",
+                            ],
+                            &[],
+                            &self.token,
+                            1024,
+                            true,
+                        )
+                        .await?;
+                    ensure!(
+                        delta.code == Some(1),
+                        "No staged delta could be verified. Refresh and review again."
+                    );
+                }
+                for key in ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"] {
+                    self.read(&["var", key])
+                        .await
+                        .context("Set your Git user.name and user.email before committing.")?;
+                }
+                let identity = s.identity.as_ref().context("Missing commit identity.")?;
+                let (parents, author) = if amend {
+                    let old = tip.context("No commit to amend.")?;
+                    self.unpublished(old).await?;
+                    let original = self.commit_headers(old).await?;
+                    self.protect_tip(old).await?;
+                    (original.parents, original.author)
+                } else {
+                    (tip.cloned().into_iter().collect(), identity.author.clone())
+                };
+                let prepared = Box::pin(self.prepare_tree()).await?;
+                self.token.report_phase("Rechecking the commit");
+                self.ready_checked(|| prepared.check(&s.repo)).await?;
+                let expected = Arc::new(commit::Expected {
+                    tree: prepared.id,
+                    parents,
+                    author,
+                });
+                let mut args = vec!["commit"];
+                if amend {
+                    args.push("--amend");
+                }
+                if identity.signing_enabled() {
+                    // An approved signature must not silently disappear if
+                    // commit.gpgSign changes while Git is starting.
+                    args.push("--gpg-sign");
+                }
+                args.extend(["-F", "-"]);
+                self.token.report_phase("Running Git commit");
+                // A nonzero exit (or Stop) can come after the ref update.
+                // Keep the exact approval for independent reconciliation.
+                self.pending_commit = Some(expected.clone());
+                self.run(&args, message.as_bytes()).await.context(
+                    "Git did not confirm the commit. Check hooks, signing and identity settings.",
+                )?;
+                self.token.report_phase("Verifying the commit");
+                let now = self.current().await?;
+                let Some(Head::Attached(branch, id)) = &now.status.head else {
+                    bail!("HEAD is no longer attached")
+                };
+                self.compare_commit(&expected, branch, id, &self.token, true)
+                    .await?;
+                self.pending_commit = None;
+                self.verified_head = now.status.head.clone();
+                Ok(format!("Committed {} on {}", id.short(), head.label()))
+            }
+            Action::Branch {
+                name,
+                start,
+                switch,
+            } => {
+                self.valid_name(name).await?;
+                let start = start
+                    .as_ref()
+                    .or(tip)
+                    .context("Make an initial commit before creating a branch.")?;
+                self.read(&["cat-file", "-e", &format!("{}^{{commit}}", start.full())])
+                    .await?;
+                ensure!(
+                    !s.refs
+                        .iter()
+                        .any(|r| r.name == format!("refs/heads/{name}").as_bytes()),
+                    "That branch already exists."
+                );
+                if *switch {
+                    ensure!(
+                        s.status.changes.is_empty(),
+                        "Commit or stash changes before switching."
+                    )
+                }
+                self.ready().await?;
+                if *switch {
+                    self.run(
+                        &[
+                            "switch",
+                            "--no-overwrite-ignore",
+                            "--no-recurse-submodules",
+                            "-c",
+                            name,
+                            start.full(),
+                        ],
+                        &[],
+                    )
+                    .await?;
+                } else {
+                    self.run(&["branch", "--no-track", name, start.full()], &[])
+                        .await?;
+                }
+                let now = self.current().await?;
+                ensure!(
+                    now.refs
+                        .iter()
+                        .any(|r| r.name == format!("refs/heads/{name}").as_bytes()
+                            && r.tip == *start),
+                    "Branch could not be verified."
+                );
+                if *switch {
+                    ensure!(
+                        now.status.head
+                            == Some(Head::Attached(name.as_bytes().to_vec(), start.clone())),
+                        "Switch could not be verified."
+                    )
+                } else {
+                    ensure!(
+                        now.status == s.status
+                            && now.index == s.index
+                            && now.features == s.features,
+                        "Checkout changed during branch creation."
+                    )
+                }
+                Ok(format!("Created {name} at {}", start.short()))
+            }
+            Action::Switch { branch, tip } => {
+                self.valid_name(branch).await?;
+                ensure!(
+                    s.status.changes.is_empty(),
+                    "Commit or stash changes before switching."
+                );
+                ensure!(
+                    s.refs
+                        .iter()
+                        .any(|r| r.name == format!("refs/heads/{branch}").as_bytes()
+                            && r.tip == *tip),
+                    "Local branch changed."
+                );
+                let trees = self
+                    .read(&["worktree", "list", "--porcelain", "-z"])
+                    .await?;
+                ensure!(
+                    !trees
+                        .split(|b| *b == 0)
+                        .any(|r| r == format!("branch refs/heads/{branch}").as_bytes()),
+                    "Branch is already checked out."
+                );
+                self.ready().await?;
+                self.run(
+                    &[
+                        "switch",
+                        "--no-overwrite-ignore",
+                        "--no-recurse-submodules",
+                        "--no-guess",
+                        branch,
+                    ],
+                    &[],
+                )
+                .await?;
+                ensure!(
+                    self.current().await?.status.head
+                        == Some(Head::Attached(branch.as_bytes().to_vec(), tip.clone())),
+                    "Switch could not be verified."
+                );
+                Ok(format!("Switched to {branch}"))
+            }
+            Action::Undo { operation } => {
+                let Head::Attached(branch, id) = head else {
+                    bail!("Undo requires a local branch.")
+                };
+                let log = self.store.activity(&s.repo)?;
+                let entry = log
+                    .iter()
+                    .find(|r| r.id < self.id)
+                    .context("No previous operation.")?;
+                ensure!(
+                    entry.id == *operation
+                        && entry.title == "Commit"
+                        && entry.phase == "Applied"
+                        && entry.after.as_ref() == Some(id)
+                        && entry.branch.as_ref() == Some(branch),
+                    "Only the latest verified Arbor commit can be undone."
+                );
+                let parent = entry
+                    .before
+                    .as_ref()
+                    .context("Initial commits cannot be undone.")?;
+                ensure!(
+                    s.status.changes.iter().all(|c| c.side == Side::Unstaged),
+                    "Unstage changes first."
+                );
+                ensure!(
+                    self.read(&["remote"]).await?.is_empty()
+                        && s.status.upstream.is_none()
+                        && !s.refs.iter().any(|r| r.name.starts_with(b"refs/remotes/")),
+                    "Cannot verify publication. Create a recovery branch instead."
+                );
+                ensure!(
+                    self.read(&["show", "-s", "--format=%P", id.full()])
+                        .await?
+                        .trim_ascii()
+                        == parent.full().as_bytes(),
+                    "Parent changed or is ambiguous."
+                );
+                self.check_publication(id).await?;
+                let name = format!("refs/heads/{}", std::str::from_utf8(branch)?);
+                self.protect_tip(id).await?;
+                self.ready().await?;
+                self.run(
+                    &[
+                        "update-ref",
+                        "-m",
+                        "Arbor undo",
+                        &name,
+                        parent.full(),
+                        id.full(),
+                    ],
+                    &[],
+                )
+                .await?;
+                let now = self.current().await?;
+                ensure!(
+                    now.status.head == Some(Head::Attached(branch.clone(), parent.clone()))
+                        && s.index == now.index,
+                    "Undo needs inspection."
+                );
+                Ok(format!("Undid {}. Changes are staged.", id.short()))
+            }
+        }
+    }
+    async fn valid_name(&self, name: &str) -> Result<()> {
+        ensure!(
+            !name.starts_with('-') && !name.is_empty() && !name.contains('\0'),
+            "Invalid branch name."
+        );
+        let valid = self
+            .read(&["check-ref-format", "--branch", name])
+            .await
+            .context("Invalid branch name.")?;
+        ensure!(
+            valid.strip_suffix(b"\n") == Some(name.as_bytes()),
+            "Use a literal branch name."
+        );
+        Ok(())
+    }
+}
+pub(super) fn restore_preview(
+    s: &Snapshot,
+    record: &arbor_app::operations::Archive,
+) -> Option<(u32, Vec<u8>)> {
+    let file = recovery::restore_target(s, record).ok()?;
+    Some((file.mode, file.bytes))
+}
+mod commit;
+mod files;
+pub(crate) use files::entry_identity;
+mod forecast;
+mod integration;
+mod inventory;
+mod rebase;
+mod rebase_paths;
+mod recovery;
+mod references;
+pub(crate) mod removal;
+mod replay_check;
+mod resolution;
+mod settings;
+mod stage;
+mod stash_apply;
+mod transport;

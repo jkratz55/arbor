@@ -1,0 +1,23 @@
+[package]
+name = "arbor-git"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+tempfile="3"
+arbor-domain.workspace = true
+anyhow.workspace = true
+arbor-app.workspace = true
+tokio.workspace = true
+blake3 = "1.8.9"
+unicode-normalization = "0.1"
+[target."cfg(unix)".dependencies]
+rustix = { version = "1.1.7", features = ["fs", "process"] }
+nix = { version = "0.31", features = ["signal", "process"] }
+
+[dev-dependencies]
+arbor-store.workspace=true
+arbor-fixtures.workspace = true
+rusqlite = { version = "0.38", features = ["bundled"] }

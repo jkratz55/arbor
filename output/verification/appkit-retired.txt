@@ -1,0 +1,336 @@
+Release measure_macos --soak --drafts --observe-stores --drain, 27 December 2026 UTC
+Retired editor cleanup, 100 cycles. Medium fixture. App-only RSS in KiB at boundaries.
+
+BENCH_START
+Slow "full callback" wall=64.17 cpu=60.65 ms
+RETIRED round=0 idle=0 views=0 stores=0 older=0 units=0
+Heap in use 21869 KiB, reserved 77824 KiB, blocks 171635
+CYCLE 0 RSS 132144
+RETIRED round=1 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 23115 KiB, reserved 86016 KiB, blocks 181006
+CYCLE 1 RSS 143008
+RETIRED round=2 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 23328 KiB, reserved 86016 KiB, blocks 181495
+CYCLE 2 RSS 150672
+RETIRED round=3 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 23477 KiB, reserved 86016 KiB, blocks 181824
+CYCLE 3 RSS 150688
+RETIRED round=4 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 23726 KiB, reserved 86016 KiB, blocks 182137
+CYCLE 4 RSS 150704
+RETIRED round=5 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 23835 KiB, reserved 86016 KiB, blocks 182298
+CYCLE 5 RSS 150960
+RETIRED round=6 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 23743 KiB, reserved 90112 KiB, blocks 182438
+CYCLE 6 RSS 151280
+RETIRED round=7 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 23767 KiB, reserved 90112 KiB, blocks 182742
+CYCLE 7 RSS 151440
+RETIRED round=8 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 23786 KiB, reserved 90112 KiB, blocks 182979
+CYCLE 8 RSS 151312
+RETIRED round=9 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 23789 KiB, reserved 90112 KiB, blocks 183247
+CYCLE 9 RSS 150864
+RETIRED round=10 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 23801 KiB, reserved 90112 KiB, blocks 183464
+CYCLE 10 RSS 151648
+RETIRED round=11 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 23832 KiB, reserved 90112 KiB, blocks 183703
+CYCLE 11 RSS 151424
+RETIRED round=12 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 23984 KiB, reserved 90112 KiB, blocks 183974
+CYCLE 12 RSS 151936
+RETIRED round=13 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24023 KiB, reserved 90112 KiB, blocks 184241
+CYCLE 13 RSS 152144
+RETIRED round=14 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24030 KiB, reserved 90112 KiB, blocks 184472
+CYCLE 14 RSS 152272
+RETIRED round=15 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24057 KiB, reserved 90112 KiB, blocks 184772
+CYCLE 15 RSS 151200
+RETIRED round=16 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24207 KiB, reserved 90112 KiB, blocks 185007
+CYCLE 16 RSS 152400
+RETIRED round=17 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24244 KiB, reserved 90112 KiB, blocks 185382
+CYCLE 17 RSS 151312
+RETIRED round=18 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24242 KiB, reserved 90112 KiB, blocks 185600
+CYCLE 18 RSS 152576
+RETIRED round=19 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24260 KiB, reserved 90112 KiB, blocks 185882
+CYCLE 19 RSS 152432
+RETIRED round=20 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24272 KiB, reserved 90112 KiB, blocks 186140
+CYCLE 20 RSS 152480
+RETIRED round=21 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24295 KiB, reserved 90112 KiB, blocks 186367
+CYCLE 21 RSS 152880
+RETIRED round=22 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24318 KiB, reserved 90112 KiB, blocks 186654
+CYCLE 22 RSS 152864
+RETIRED round=23 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24352 KiB, reserved 90112 KiB, blocks 186905
+CYCLE 23 RSS 152944
+RETIRED round=24 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24364 KiB, reserved 90112 KiB, blocks 187162
+CYCLE 24 RSS 152944
+RETIRED round=25 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24385 KiB, reserved 90112 KiB, blocks 187459
+CYCLE 25 RSS 151872
+RETIRED round=26 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24395 KiB, reserved 90112 KiB, blocks 187623
+CYCLE 26 RSS 153248
+RETIRED round=27 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24415 KiB, reserved 90112 KiB, blocks 187894
+CYCLE 27 RSS 153168
+RETIRED round=28 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24424 KiB, reserved 90112 KiB, blocks 188071
+CYCLE 28 RSS 153232
+RETIRED round=29 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24456 KiB, reserved 90112 KiB, blocks 188474
+CYCLE 29 RSS 153264
+RETIRED round=30 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24466 KiB, reserved 90112 KiB, blocks 188674
+CYCLE 30 RSS 153248
+RETIRED round=31 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24487 KiB, reserved 90112 KiB, blocks 188968
+CYCLE 31 RSS 153312
+RETIRED round=32 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24488 KiB, reserved 90112 KiB, blocks 189226
+CYCLE 32 RSS 153632
+RETIRED round=33 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24498 KiB, reserved 90112 KiB, blocks 189419
+CYCLE 33 RSS 153424
+RETIRED round=34 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24537 KiB, reserved 90112 KiB, blocks 189720
+CYCLE 34 RSS 153408
+RETIRED round=35 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24553 KiB, reserved 90112 KiB, blocks 190023
+CYCLE 35 RSS 153488
+RETIRED round=36 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24562 KiB, reserved 90112 KiB, blocks 190220
+CYCLE 36 RSS 153376
+RETIRED round=37 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24560 KiB, reserved 94208 KiB, blocks 190432
+CYCLE 37 RSS 153792
+RETIRED round=38 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24583 KiB, reserved 94208 KiB, blocks 190709
+CYCLE 38 RSS 153856
+RETIRED round=39 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24594 KiB, reserved 94208 KiB, blocks 190948
+CYCLE 39 RSS 154096
+RETIRED round=40 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24602 KiB, reserved 94208 KiB, blocks 191143
+CYCLE 40 RSS 153696
+RETIRED round=41 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24631 KiB, reserved 94208 KiB, blocks 191529
+CYCLE 41 RSS 153776
+RETIRED round=42 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24631 KiB, reserved 94208 KiB, blocks 191735
+CYCLE 42 RSS 153920
+RETIRED round=43 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24650 KiB, reserved 94208 KiB, blocks 191987
+CYCLE 43 RSS 153872
+RETIRED round=44 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24657 KiB, reserved 94208 KiB, blocks 192243
+CYCLE 44 RSS 154096
+RETIRED round=45 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24671 KiB, reserved 94208 KiB, blocks 192502
+CYCLE 45 RSS 153872
+RETIRED round=46 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24665 KiB, reserved 94208 KiB, blocks 192665
+CYCLE 46 RSS 154208
+RETIRED round=47 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24698 KiB, reserved 94208 KiB, blocks 193035
+CYCLE 47 RSS 154192
+RETIRED round=48 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24719 KiB, reserved 94208 KiB, blocks 193313
+CYCLE 48 RSS 153952
+RETIRED round=49 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24736 KiB, reserved 94208 KiB, blocks 193521
+CYCLE 49 RSS 154880
+RETIRED round=50 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24759 KiB, reserved 94208 KiB, blocks 193876
+CYCLE 50 RSS 153840
+RETIRED round=51 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24749 KiB, reserved 94208 KiB, blocks 194015
+CYCLE 51 RSS 155136
+RETIRED round=52 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24765 KiB, reserved 94208 KiB, blocks 194210
+CYCLE 52 RSS 154784
+RETIRED round=53 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24839 KiB, reserved 94208 KiB, blocks 194475
+CYCLE 53 RSS 155008
+RETIRED round=54 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24860 KiB, reserved 94208 KiB, blocks 194859
+CYCLE 54 RSS 155328
+RETIRED round=55 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24864 KiB, reserved 94208 KiB, blocks 195034
+CYCLE 55 RSS 155104
+RETIRED round=56 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24884 KiB, reserved 94208 KiB, blocks 195337
+CYCLE 56 RSS 154848
+RETIRED round=57 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24894 KiB, reserved 94208 KiB, blocks 195604
+CYCLE 57 RSS 154976
+RETIRED round=58 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24915 KiB, reserved 94208 KiB, blocks 195888
+CYCLE 58 RSS 155008
+RETIRED round=59 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24932 KiB, reserved 94208 KiB, blocks 196077
+CYCLE 59 RSS 155152
+RETIRED round=60 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24954 KiB, reserved 94208 KiB, blocks 196365
+CYCLE 60 RSS 154928
+RETIRED round=61 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24961 KiB, reserved 94208 KiB, blocks 196619
+CYCLE 61 RSS 154960
+RETIRED round=62 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24977 KiB, reserved 94208 KiB, blocks 196898
+CYCLE 62 RSS 154960
+RETIRED round=63 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24965 KiB, reserved 94208 KiB, blocks 197042
+CYCLE 63 RSS 155360
+RETIRED round=64 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 24986 KiB, reserved 94208 KiB, blocks 197353
+CYCLE 64 RSS 155280
+RETIRED round=65 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25013 KiB, reserved 94208 KiB, blocks 197647
+CYCLE 65 RSS 155184
+RETIRED round=66 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25009 KiB, reserved 94208 KiB, blocks 197784
+CYCLE 66 RSS 155104
+RETIRED round=67 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25060 KiB, reserved 94208 KiB, blocks 198136
+CYCLE 67 RSS 155136
+RETIRED round=68 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25082 KiB, reserved 94208 KiB, blocks 198439
+CYCLE 68 RSS 154256
+RETIRED round=69 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25088 KiB, reserved 94208 KiB, blocks 198650
+CYCLE 69 RSS 155232
+RETIRED round=70 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25099 KiB, reserved 94208 KiB, blocks 198914
+CYCLE 70 RSS 155344
+RETIRED round=71 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25108 KiB, reserved 94208 KiB, blocks 199164
+CYCLE 71 RSS 155248
+RETIRED round=72 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25111 KiB, reserved 94208 KiB, blocks 199359
+CYCLE 72 RSS 155456
+RETIRED round=73 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25139 KiB, reserved 94208 KiB, blocks 199710
+CYCLE 73 RSS 154352
+RETIRED round=74 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25136 KiB, reserved 94208 KiB, blocks 199895
+CYCLE 74 RSS 155632
+RETIRED round=75 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25155 KiB, reserved 94208 KiB, blocks 200189
+CYCLE 75 RSS 155280
+RETIRED round=76 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25177 KiB, reserved 94208 KiB, blocks 200381
+CYCLE 76 RSS 155584
+RETIRED round=77 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25190 KiB, reserved 94208 KiB, blocks 200682
+CYCLE 77 RSS 155760
+RETIRED round=78 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25216 KiB, reserved 94208 KiB, blocks 201000
+CYCLE 78 RSS 155536
+RETIRED round=79 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25220 KiB, reserved 94208 KiB, blocks 201226
+CYCLE 79 RSS 155472
+RETIRED round=80 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25215 KiB, reserved 98304 KiB, blocks 201364
+CYCLE 80 RSS 155776
+RETIRED round=81 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25218 KiB, reserved 98304 KiB, blocks 201674
+CYCLE 81 RSS 155712
+RETIRED round=82 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25234 KiB, reserved 98304 KiB, blocks 201951
+CYCLE 82 RSS 155680
+RETIRED round=83 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25241 KiB, reserved 98304 KiB, blocks 202200
+CYCLE 83 RSS 155456
+RETIRED round=84 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25245 KiB, reserved 98304 KiB, blocks 202363
+CYCLE 84 RSS 154720
+RETIRED round=85 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25267 KiB, reserved 98304 KiB, blocks 202721
+CYCLE 85 RSS 155760
+RETIRED round=86 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25281 KiB, reserved 98304 KiB, blocks 202991
+CYCLE 86 RSS 155584
+RETIRED round=87 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25307 KiB, reserved 98304 KiB, blocks 203246
+CYCLE 87 RSS 155792
+RETIRED round=88 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25320 KiB, reserved 98304 KiB, blocks 203520
+CYCLE 88 RSS 155680
+RETIRED round=89 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25324 KiB, reserved 98304 KiB, blocks 203742
+CYCLE 89 RSS 155792
+RETIRED round=90 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25339 KiB, reserved 98304 KiB, blocks 203992
+CYCLE 90 RSS 155680
+RETIRED round=91 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25336 KiB, reserved 102400 KiB, blocks 204164
+CYCLE 91 RSS 156480
+RETIRED round=92 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25363 KiB, reserved 102400 KiB, blocks 204515
+CYCLE 92 RSS 156224
+RETIRED round=93 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25364 KiB, reserved 102400 KiB, blocks 204695
+CYCLE 93 RSS 156432
+RETIRED round=94 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25387 KiB, reserved 102400 KiB, blocks 205062
+CYCLE 94 RSS 156400
+RETIRED round=95 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25395 KiB, reserved 102400 KiB, blocks 205280
+CYCLE 95 RSS 156368
+RETIRED round=96 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25413 KiB, reserved 102400 KiB, blocks 205536
+CYCLE 96 RSS 156384
+RETIRED round=97 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25464 KiB, reserved 102400 KiB, blocks 205790
+CYCLE 97 RSS 156608
+RETIRED round=98 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25480 KiB, reserved 102400 KiB, blocks 206045
+CYCLE 98 RSS 156448
+RETIRED round=99 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25490 KiB, reserved 102400 KiB, blocks 206288
+CYCLE 99 RSS 156640
+RETIRED round=100 idle=0 views=2 stores=2 older=0 units=0
+Heap in use 25522 KiB, reserved 102400 KiB, blocks 206626
+CYCLE 100 RSS 156608
+RETIRED round=100 idle=1 views=0 stores=1 older=0 units=0
+Heap in use 21590 KiB, reserved 102400 KiB, blocks 162627
+IDLE 1 RSS 151552
+RETIRED round=100 idle=5 views=0 stores=1 older=0 units=0
+Heap in use 21575 KiB, reserved 102400 KiB, blocks 162588
+IDLE 5 RSS 151456
+RETIRED round=100 idle=15 views=0 stores=1 older=0 units=0
+Heap in use 21672 KiB, reserved 102400 KiB, blocks 162534
+IDLE 15 RSS 151312
+external-save n=100 median=422.38 p95=435.77 max=483.12 ms
+find n=100 median=16.89 p95=17.99 max=20.11 ms
+first-history n=1 median=166.16 p95=166.16 max=166.16 ms
+first-patch n=1 median=48.07 p95=48.07 max=48.07 ms
+first-status n=1 median=454.58 p95=454.58 max=454.58 ms
+history n=100 median=70.79 p95=76.36 max=166.16 ms
+scroll n=1000 median=2.23 p95=3.15 max=8.44 ms
+tick n=4377 median=0.05 p95=13.08 max=64.16 ms
+tick-cpu n=4377 median=0.05 p95=12.59 max=60.65 ms
+warm-history n=99 median=70.78 p95=76.36 max=77.56 ms
+warm-patch n=100 median=25.95 p95=27.42 max=27.96 ms
+warm-status n=100 median=269.92 p95=285.25 max=325.05 ms
+Completed AppKit wakeups 749
+Live tables 0, snapshots 0 in 201 recorded views
+Live changes editors 0, storage 0 in 101 observations
+Live description editors 0, storage 0 in 101 observations
+Retained history sample 99, UTF16 0, managers 1
+Live history editors 0, storage 1 in 100 observations
+Live inspector editors 0, storage 0 in 100 observations

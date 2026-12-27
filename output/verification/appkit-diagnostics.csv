@@ -1,0 +1,8 @@
+case,heap_at_1_kib,heap_at_20_kib,heap_at_idle_15_kib,scroll_effects_at_idle_5,press_recognizers_at_idle_5,key_value_dependencies_at_idle_5,surviving_sampled_editor_views,surviving_sampled_text_stores,leaks_reported
+drain-first,18201,21726,17822,22,129,3990,0,24,0
+drain-pinned,18161,21638,17729,22,131,3991,0,20,0
+drain-static,17281,19113,15242,0,127,2602,0,28,0
+drain-pool,17294,19142,15225,0,131,2663,0,22,0
+drain-event,17307,18015,14031,0,11,2602,0,1,0
+drain-ready,17248,18072,14102,0,11,2648,0,2,0
+drain-floating-ready,17966,20467,16608,22,11,3675,0,2,0

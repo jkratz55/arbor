@@ -1,0 +1,589 @@
+use super::*;
+use arbor_app::operations::{ChangeKind, ChangeReview, Integration, MergeReview};
+impl Transaction<'_> {
+    pub(super) async fn integrate(&mut self, step: &Integration) -> Result<String> {
+        let s = &self.plan.expected;
+        let head = s.status.head.as_ref().context("Missing HEAD")?;
+        let tip = head.oid().context("Initial commit required.")?;
+        let op = s.operation;
+        let mut originals = Vec::new();
+        let mut destinations = super::rebase_paths::Destinations::default();
+        let starting = matches!(step, Integration::Merge(..) | Integration::Apply(..));
+        if starting {
+            ensure!(
+                op == Operation::Idle
+                    && matches!(head, Head::Attached(..))
+                    && s.status.changes.is_empty(),
+                "Start from a clean, idle branch."
+            );
+        }
+        if op == Operation::Merge && step == &Integration::Continue {
+            ensure!(
+                s.merge_parent.is_some() && s.prepared_message.is_some(),
+                "Finish this multi-parent or custom-message merge with Git."
+            );
+        }
+        let mut replay = if op == Operation::Rebase && !starting {
+            self.resume_replay(step).await?
+        } else {
+            None
+        };
+        let mut args = match step {
+            Integration::Merge(approved) => {
+                let id = &approved.target;
+                let message = &approved.message;
+                let fresh = self.git.merge_review(s, id, message, &self.token).await?;
+                ensure!(
+                    &fresh == approved.as_ref(),
+                    "The merge forecast, message or destination changed. Review the merge again."
+                );
+                vec![
+                    "merge",
+                    "--no-overwrite-ignore",
+                    "--no-autostash",
+                    "--no-edit",
+                    "--no-ff",
+                    "-m",
+                    message,
+                    id.full(),
+                ]
+            }
+            Integration::Apply(approved) => {
+                let id = &approved.source.id;
+                let fresh = self
+                    .git
+                    .change_review(s, approved.kind, id, &self.token)
+                    .await?;
+                ensure!(
+                    &fresh == approved.as_ref(),
+                    "The source, patch or destination changed. Review the change again."
+                );
+                ensure!(
+                    approved.kind != ChangeKind::Revert || !fresh.forecast.unchanged(),
+                    "This revert would leave the tree unchanged. No commit is needed."
+                );
+                vec![
+                    match approved.kind {
+                        ChangeKind::Pick => "cherry-pick",
+                        ChangeKind::Revert => "revert",
+                    },
+                    "--no-edit",
+                    id.full(),
+                ]
+            }
+            Integration::Continue | Integration::Abort | Integration::Skip => {
+                if let Some(progress) = &s.rebase_stop {
+                    if let (Some(name), Some(old)) = (&progress.branch, &progress.original) {
+                        let reference = [b"refs/heads/".as_slice(), name.as_slice()].concat();
+                        ensure!(
+                            s.refs.iter().any(|r| r.name == reference && &r.tip == old),
+                            "The original branch moved during rebase. Inspect the branch in Git before continuing or aborting."
+                        );
+                    }
+                    if step != &Integration::Abort
+                        && let Some(reason) = progress.blocked
+                    {
+                        bail!("{reason}")
+                    }
+                }
+                if step == &Integration::Skip {
+                    ensure!(s.skip_allowed(), "No verified commit can be skipped.");
+                }
+                if step == &Integration::Continue {
+                    ensure!(
+                        s.continue_allowed(),
+                        "Check the active operation and resolve any remaining conflicts first."
+                    );
+                }
+                let command = match op {
+                    Operation::Merge => "merge",
+                    Operation::CherryPick => "cherry-pick",
+                    Operation::Revert => "revert",
+                    Operation::Rebase => "rebase",
+                    _ => bail!("There is no supported sequence to finish. Inspect Changes."),
+                };
+                let flag = match step {
+                    Integration::Continue => {
+                        ensure!(
+                            !s.status.changes.iter().any(|c| c.side == Side::Conflict),
+                            "Resolve all conflicts first."
+                        );
+                        "--continue"
+                    }
+                    Integration::Skip => {
+                        ensure!(
+                            matches!(op, Operation::Rebase | Operation::CherryPick),
+                            "This sequence cannot skip."
+                        );
+                        "--skip"
+                    }
+                    _ => "--abort",
+                };
+                if op == Operation::Rebase {
+                    destinations = Box::pin(self.paused_destinations(step, tip)).await?;
+                }
+                if flag != "--continue" {
+                    ensure!(
+                        !s.status
+                            .changes
+                            .iter()
+                            .any(|c| c.side == Side::Unstaged || c.submodule),
+                        "Protect unstaged or untracked changes outside Arbor before continuing."
+                    );
+                    for c in &s.status.changes {
+                        let expected = if files::vacant(&s.repo, &c.path)? {
+                            None
+                        } else {
+                            let file = files::Regular::read(&s.repo, &c.path)?;
+                            self.protect_file(&c.path, file.mode, &file.bytes)?;
+                            Some(file.restore_check(s.index))
+                        };
+                        originals.push((&c.path, expected));
+                    }
+                }
+                vec![command, flag]
+            }
+        };
+        if starting && s.identity.as_ref().is_some_and(|i| i.signing_enabled()) {
+            args.insert(1, "--gpg-sign");
+        }
+        let approved_tree = if step == &Integration::Continue
+            && matches!(
+                op,
+                Operation::Merge | Operation::CherryPick | Operation::Revert
+            ) {
+            let prepared = Box::pin(self.prepare_tree()).await?;
+            self.token.report_phase("Rechecking the resolution");
+            Some(prepared)
+        } else {
+            None
+        };
+        let forecast = match step {
+            Integration::Merge(review) => Some(&review.forecast),
+            Integration::Apply(review) => Some(&review.forecast),
+            _ => None,
+        };
+        // Git's --no-overwrite-ignore can still replace an ignored file
+        // during a three-way merge. Recheck the exact forecast after the
+        // recovery ref is written, even when status is still clean.
+        let plan = self.plan;
+        let check_paths = || {
+            if let Some(forecast) = forecast {
+                forecast::check_paths(
+                    &s.repo,
+                    plan.action.title(),
+                    &plan.cancel,
+                    &forecast.added,
+                    &forecast.conflicts,
+                    &[],
+                )
+            } else {
+                destinations.check(plan)
+            }
+        };
+        if starting {
+            check_paths()?;
+        }
+        self.protect_tip(tip).await?;
+        self.ready_checked(|| {
+            check_paths()?;
+            if let Some(tree) = &approved_tree {
+                tree.check(&s.repo)?;
+            }
+            for (path, expected) in originals {
+                let unchanged = match expected {
+                    None => files::vacant(&s.repo, path)?,
+                    Some(stamp) => files::Regular::read(&s.repo, path)
+                        .is_ok_and(|current| current.restore_check(s.index) == stamp),
+                };
+                ensure!(
+                    unchanged,
+                    "File changed during backup. Review {} before trying again.",
+                    path.display()
+                );
+            }
+            Ok(())
+        })
+        .await?;
+        if approved_tree.is_some() {
+            self.token.report_phase("Continuing the operation");
+        }
+        let result = self.run(&args, &[]).await;
+        if approved_tree.is_some() {
+            self.token.report_phase("Verifying the result");
+        }
+        let after = self.current().await?;
+        // Starting or continuing can legitimately stop at a new conflict.
+        // Aborting must end the sequence, even if the process reported success.
+        if step == &Integration::Abort {
+            if after.operation != Operation::Idle {
+                let reason = result.as_ref().err().map_or_else(
+                    || "Git did not clear the operation.".to_owned(),
+                    |error| error.to_string(),
+                );
+                bail!(
+                    "Abort did not finish. {:?} is still active. {reason} Inspect Changes and the saved copies before deciding how to proceed.",
+                    after.operation
+                );
+            }
+            ensure!(
+                op != Operation::Merge || after.status.head == s.status.head,
+                "Abort ended the merge but HEAD changed. Inspect History and the saved copies."
+            );
+            if let Some(stop) = s.rebase_stop.as_ref()
+                && let (Some(branch), Some(tip)) = (&stop.branch, &stop.original)
+            {
+                ensure!(
+                    matches!(&after.status.head,Some(Head::Attached(name,id)) if name==branch && id==tip),
+                    "Abort ended the rebase without restoring the expected branch and tip. Inspect History and the saved copies."
+                );
+            }
+        }
+        if matches!(step, Integration::Abort | Integration::Skip)
+            && matches!(op, Operation::CherryPick | Operation::Revert)
+            && after.operation == Operation::Idle
+        {
+            ensure!(
+                after.status.head == s.status.head,
+                "The operation ended but the original destination changed. Check History before continuing."
+            );
+        }
+        if step == &Integration::Skip
+            && after.operation == op
+            && after.sequence_commit == s.sequence_commit
+            && after.sequence_step == s.sequence_step
+            && after.status.head == s.status.head
+        {
+            bail!(
+                "Skip did not advance. Check the stopped commit and saved copies before proceeding."
+            );
+        }
+        if after.operation != Operation::Idle {
+            if let Integration::Merge(approved) = step {
+                ensure!(
+                    after.operation == Operation::Merge
+                        && after.merge_parent.as_ref() == Some(&approved.target)
+                        && after.status.head == s.status.head,
+                    "Git paused at an unexpected merge or destination. Inspect Changes and Activity before continuing."
+                );
+            }
+            if let Integration::Apply(review) = step {
+                let expected = match review.kind {
+                    ChangeKind::Pick => Operation::CherryPick,
+                    ChangeKind::Revert => Operation::Revert,
+                };
+                ensure!(
+                    after.operation == expected
+                        && after.sequence_commit.as_ref() == Some(&review.source.id)
+                        && after.status.head == s.status.head,
+                    "Git stopped at an unexpected operation or commit. Inspect Changes and Activity before continuing."
+                );
+            }
+            if after.operation == Operation::Rebase
+                && let Some(plan) = replay.take()
+            {
+                ensure!(
+                    after.sequence_commit != s.sequence_commit
+                        || after.sequence_step != s.sequence_step,
+                    "Rebase is still stopped on the same step. Check the prepared message, staged content and signing tool."
+                );
+                self.pause_replay(plan, &after)?;
+                return Ok("Rebase paused at the next step. Inspect Changes to continue.".into());
+            }
+            ensure!(
+                after
+                    .status
+                    .changes
+                    .iter()
+                    .any(|c| c.side == Side::Conflict)
+                    || starting,
+                "Git paused. Review the sequencer state and signing settings before proceeding."
+            );
+            let message = format!("{:?} paused. Inspect Changes to continue.", after.operation);
+            self.verified_pause = Some(Box::new(after));
+            return Ok(message);
+        }
+        result?;
+        if matches!(step, Integration::Abort | Integration::Skip) {
+            // Re-check the observed idle HEAD during final journal reconciliation.
+            self.verified_head = after.status.head.clone();
+        }
+        if let Some(plan) = replay {
+            return self
+                .finish_replay(plan, &after, step == &Integration::Abort)
+                .await;
+        }
+        let id = after
+            .status
+            .head
+            .as_ref()
+            .and_then(Head::oid)
+            .context("Missing result.")?;
+        if starting
+            || step == &Integration::Continue
+                && matches!(
+                    op,
+                    Operation::Merge | Operation::CherryPick | Operation::Revert
+                )
+        {
+            ensure!(
+                matches!((head,&after.status.head),
+                (Head::Attached(before,_),Some(Head::Attached(now,_))) if before == now)
+                    || matches!(
+                        (head, &after.status.head),
+                        (Head::Detached(_), Some(Head::Detached(_)))
+                    ),
+                "The destination branch changed during integration. Check History before continuing."
+            );
+            let actual = self.commit_headers(id).await?;
+            if let Some(tree) = approved_tree
+                .as_ref()
+                .map(|t| &t.id)
+                .or_else(|| forecast.map(|f| &f.tree))
+            {
+                ensure!(
+                    forecast.is_none_or(|f| f.conflicts.is_empty()),
+                    "Git created a commit despite predicted conflicts. Inspect the result in History before continuing."
+                );
+                self.git
+                    .check_original_objects(&s.repo, &self.token)
+                    .await?;
+                ensure!(
+                    &actual.tree == tree,
+                    "{}",
+                    if forecast.is_some() {
+                        "The resulting commit differs from the reviewed tree. Inspect History and Activity before retrying."
+                    } else {
+                        "The resulting commit differs from the approved staged tree. Inspect History before continuing."
+                    }
+                );
+            }
+            ensure!(
+                actual.parents.first() == Some(tip),
+                "Unexpected first parent. Check History."
+            );
+            let incoming = match step {
+                Integration::Merge(review) => Some(&review.target),
+                Integration::Continue if op == Operation::Merge => s.merge_parent.as_ref(),
+                _ => None,
+            };
+            if let Some(target) = incoming {
+                ensure!(
+                    actual.parents.len() == 2 && actual.parents.get(1) == Some(target),
+                    "Unexpected incoming parent."
+                )
+            } else {
+                ensure!(
+                    actual.parents.len() == 1,
+                    "Unexpected extra parent. Check History."
+                );
+            }
+            let expected = s.identity.as_ref().context("Missing identity.")?;
+            let picked = match step {
+                Integration::Apply(review) if review.kind == ChangeKind::Pick => {
+                    Some(&review.source.id)
+                }
+                Integration::Continue if op == Operation::CherryPick => Some(
+                    s.sequence_commit
+                        .as_ref()
+                        .context("Missing cherry-pick source. Inspect History.")?,
+                ),
+                _ => None,
+            };
+            let author = if let Some(source) = picked {
+                self.commit_headers(source).await?.author
+            } else {
+                expected.author.clone()
+            };
+            ensure!(
+                actual.author == author && actual.committer == expected.committer,
+                "Unexpected author or committer after integration. Inspect {} in History.",
+                id.full()
+            );
+            ensure!(
+                actual.signed == expected.signing_enabled(),
+                "The commit signature differs from review. Inspect {} in History before retrying.",
+                id.full()
+            );
+            self.verified_head = after.status.head.clone();
+        }
+        Ok(format!("{} finished at {}", step.title(), id.short()))
+    }
+}
+
+impl Runner {
+    async fn check_original_objects(&self, repo: &Checkout, token: &Cancellation) -> Result<()> {
+        // A replacement object or graft can change the meaning of a commit ID,
+        // including turning a merge or boundary into an apparent root.
+        ensure!(
+            !repo.common.canonical.join("info/grafts").try_exists()?
+                && self
+                    .read(
+                        &repo.root.canonical,
+                        &[
+                            "for-each-ref",
+                            "--count=1",
+                            "--format=%(refname)",
+                            "refs/replace"
+                        ],
+                        token
+                    )
+                    .await?
+                    .is_empty(),
+            "Inspect grafts and replacement objects in Git before applying this commit."
+        );
+        Ok(())
+    }
+
+    pub async fn change_review(
+        &self,
+        s: &Snapshot,
+        kind: ChangeKind,
+        target: &Oid,
+        token: &Cancellation,
+    ) -> Result<ChangeReview> {
+        verify(&s.repo)?;
+        let Some(destination @ Head::Attached(..)) = &s.status.head else {
+            bail!("Choose an existing local branch first.")
+        };
+        ensure!(
+            !s.repo.bare && s.operation == Operation::Idle && s.status.changes.is_empty(),
+            "Start from a clean, idle branch."
+        );
+        ensure!(
+            s.identity.is_some(),
+            "Check the author, committer and signing configuration in Git Settings."
+        );
+        self.check_original_objects(&s.repo, token).await?;
+        let source = self.commit_info(&s.repo, target.clone(), token).await?;
+        ensure!(
+            !source.shallow,
+            "The parent is outside this shallow clone. Deepen the clone and refresh History."
+        );
+        ensure!(
+            source.parents.len() <= 1,
+            "Choose a non-merge commit. A merge needs an explicit mainline parent."
+        );
+        let comparison = match (kind, source.parents.first()) {
+            (ChangeKind::Pick, parent) => Comparison::Commit {
+                target: target.clone(),
+                parent: parent.cloned(),
+            },
+            (ChangeKind::Revert, Some(parent)) => Comparison::Commit {
+                target: parent.clone(),
+                parent: Some(target.clone()),
+            },
+            (ChangeKind::Revert, None) => Comparison::ReverseRoot(target.clone()),
+        };
+        let patch = self.patch(&s.repo, comparison, token).await?;
+        // A revert swaps the base and incoming trees. Git's built-in empty
+        // tree represents the parent of a true root in either object format.
+        let empty;
+        let parent = if let Some(parent) = source.parents.first() {
+            parent
+        } else {
+            let raw = self
+                .read(
+                    &s.repo.root.canonical,
+                    &["hash-object", "-t", "tree", "--stdin"],
+                    token,
+                )
+                .await?;
+            empty = Oid::parse(raw.trim_ascii()).context("Missing empty tree.")?;
+            &empty
+        };
+        let (base, incoming) = match kind {
+            ChangeKind::Pick => (parent, target),
+            ChangeKind::Revert => (target, parent),
+        };
+        let forecast = self
+            .integration_forecast(
+                &s.repo,
+                base,
+                destination.oid().context("Missing destination.")?,
+                incoming,
+                token,
+            )
+            .await?;
+        Ok(ChangeReview {
+            forecast,
+            kind,
+            source,
+            destination: destination.clone(),
+            patch,
+        })
+    }
+    pub async fn merge_review(
+        &self,
+        s: &Snapshot,
+        target: &Oid,
+        message: &str,
+        token: &Cancellation,
+    ) -> Result<MergeReview> {
+        verify(&s.repo)?;
+        self.check_original_objects(&s.repo, token).await?;
+        let Some(destination @ Head::Attached(_, tip)) = &s.status.head else {
+            bail!("Select a local branch first.")
+        };
+        ensure!(
+            !message.trim().is_empty() && !message.contains('\0'),
+            "Enter a merge message."
+        );
+        ensure!(
+            !s.repo.bare && s.operation == Operation::Idle && s.status.changes.is_empty(),
+            "A clean working tree is required."
+        );
+        let base = self.fork_point(&s.repo, tip, target, token).await?;
+        ensure!(
+            &base != target,
+            "This branch already includes the incoming commit."
+        );
+        let root = &s.repo.root.canonical;
+        let paths = async |id: &Oid| -> Result<std::collections::BTreeSet<RepoPath>> {
+            let raw = self
+                .read(
+                    root,
+                    &[
+                        "diff",
+                        "--name-only",
+                        "--no-renames",
+                        "--ignore-submodules=none",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "-z",
+                        base.full(),
+                        id.full(),
+                        "--",
+                    ],
+                    token,
+                )
+                .await?;
+            raw.split(|b| *b == 0)
+                .filter(|r| !r.is_empty())
+                .map(|r| RepoPath::new(r).context("Invalid merge path"))
+                .collect()
+        };
+        let (ours, theirs) = tokio::join!(paths(tip), paths(target));
+        let (ours, theirs) = (ours?, theirs?);
+        let forecast = self
+            .integration_forecast(&s.repo, &base, tip, target, token)
+            .await?;
+        Ok(MergeReview {
+            destination: destination.clone(),
+            target: target.clone(),
+            base,
+            message: message.to_owned(),
+            forecast,
+            incoming: theirs.len(),
+            overlap: ours.intersection(&theirs).count(),
+            sample: theirs
+                .into_iter()
+                .take(500)
+                .map(|p| {
+                    let both = ours.contains(&p);
+                    (p, both)
+                })
+                .collect(),
+        })
+    }
+}

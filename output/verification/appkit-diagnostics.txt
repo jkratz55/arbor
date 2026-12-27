@@ -1,0 +1,93 @@
+Release measure_macos --drafts --drain, 27 December 2026 UTC
+Diagnostics build, 30 cycles. Medium fixture. App-only RSS in KiB at boundaries.
+
+BENCH_START
+Slow "full callback" wall=61.71 cpu=59.58 ms
+Heap in use 21804 KiB, reserved 86016 KiB, blocks 171075
+CYCLE 0 RSS 130368
+Heap in use 23260 KiB, reserved 90112 KiB, blocks 180905
+CYCLE 1 RSS 143024
+Heap in use 23439 KiB, reserved 90112 KiB, blocks 181280
+CYCLE 2 RSS 151088
+Heap in use 23596 KiB, reserved 90112 KiB, blocks 181681
+CYCLE 3 RSS 151600
+Heap in use 23864 KiB, reserved 90112 KiB, blocks 181908
+CYCLE 4 RSS 152080
+Heap in use 23951 KiB, reserved 90112 KiB, blocks 182174
+CYCLE 5 RSS 152352
+Heap in use 23917 KiB, reserved 90112 KiB, blocks 182287
+CYCLE 6 RSS 150576
+Heap in use 23948 KiB, reserved 90112 KiB, blocks 182545
+CYCLE 7 RSS 151040
+Heap in use 23959 KiB, reserved 90112 KiB, blocks 182718
+CYCLE 8 RSS 151952
+Heap in use 23971 KiB, reserved 90112 KiB, blocks 183052
+CYCLE 9 RSS 151760
+Heap in use 23986 KiB, reserved 90112 KiB, blocks 183381
+CYCLE 10 RSS 151968
+Heap in use 24020 KiB, reserved 90112 KiB, blocks 183619
+CYCLE 11 RSS 152000
+Heap in use 24038 KiB, reserved 90112 KiB, blocks 183829
+CYCLE 12 RSS 151952
+Heap in use 24047 KiB, reserved 90112 KiB, blocks 184067
+CYCLE 13 RSS 150976
+Heap in use 24105 KiB, reserved 90112 KiB, blocks 184489
+CYCLE 14 RSS 152112
+Heap in use 24095 KiB, reserved 90112 KiB, blocks 184561
+CYCLE 15 RSS 152224
+Heap in use 24113 KiB, reserved 90112 KiB, blocks 184860
+CYCLE 16 RSS 151360
+Heap in use 24129 KiB, reserved 90112 KiB, blocks 185107
+CYCLE 17 RSS 151136
+Heap in use 24129 KiB, reserved 90112 KiB, blocks 185339
+CYCLE 18 RSS 152432
+Heap in use 24153 KiB, reserved 90112 KiB, blocks 185647
+CYCLE 19 RSS 152224
+Heap in use 24150 KiB, reserved 90112 KiB, blocks 185856
+CYCLE 20 RSS 152496
+Heap in use 24165 KiB, reserved 90112 KiB, blocks 186014
+CYCLE 21 RSS 152544
+Heap in use 24181 KiB, reserved 90112 KiB, blocks 186285
+CYCLE 22 RSS 152512
+Heap in use 24200 KiB, reserved 90112 KiB, blocks 186622
+CYCLE 23 RSS 151600
+Heap in use 24222 KiB, reserved 90112 KiB, blocks 186917
+CYCLE 24 RSS 152448
+Heap in use 24225 KiB, reserved 90112 KiB, blocks 187132
+CYCLE 25 RSS 152704
+Heap in use 24248 KiB, reserved 90112 KiB, blocks 187469
+CYCLE 26 RSS 152480
+Heap in use 24243 KiB, reserved 90112 KiB, blocks 187566
+CYCLE 27 RSS 152672
+Heap in use 24301 KiB, reserved 90112 KiB, blocks 187884
+CYCLE 28 RSS 152656
+Heap in use 24332 KiB, reserved 90112 KiB, blocks 188259
+CYCLE 29 RSS 151680
+Heap in use 24342 KiB, reserved 90112 KiB, blocks 188498
+CYCLE 30 RSS 152896
+Heap in use 20452 KiB, reserved 90112 KiB, blocks 144649
+IDLE 1 RSS 147648
+Heap in use 20455 KiB, reserved 90112 KiB, blocks 144644
+IDLE 5 RSS 147648
+Heap in use 20418 KiB, reserved 90112 KiB, blocks 144573
+IDLE 15 RSS 147472
+external-save n=30 median=390.24 p95=405.06 max=409.86 ms
+find n=30 median=16.87 p95=17.84 max=20.86 ms
+first-history n=1 median=167.53 p95=167.53 max=167.53 ms
+first-patch n=1 median=48.32 p95=48.32 max=48.32 ms
+first-status n=1 median=420.15 p95=420.15 max=420.15 ms
+history n=30 median=69.93 p95=73.41 max=167.53 ms
+scroll n=300 median=2.22 p95=2.93 max=8.33 ms
+tick n=1571 median=0.04 p95=12.43 max=61.71 ms
+tick-cpu n=1571 median=0.04 p95=12.07 max=59.58 ms
+warm-history n=29 median=69.83 p95=73.22 max=73.41 ms
+warm-patch n=30 median=26.07 p95=29.06 max=32.28 ms
+warm-status n=30 median=247.08 p95=290.55 max=300.27 ms
+Completed AppKit wakeups 202
+Live tables 0, snapshots 0 in 61 recorded views
+Live changes editors 0, storage 0 in 31 observations
+Live description editors 0, storage 0 in 31 observations
+Retained history sample 29, UTF16 0, managers 1
+Live history editors 0, storage 1 in 30 observations
+Retained inspector sample 29, UTF16 0, managers 1
+Live inspector editors 0, storage 1 in 30 observations

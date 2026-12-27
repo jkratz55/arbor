@@ -1,0 +1,18 @@
+[package]
+name = "arbor-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+arbor-domain.workspace = true
+anyhow.workspace = true
+arbor-app.workspace = true
+rusqlite = { version = "0.38", features = ["bundled"] }
+blake3 = "1.8.9"
+[target."cfg(unix)".dependencies]
+rustix = { version = "1.1.7", features = ["fs"] }
+
+[dev-dependencies]
+arbor-fixtures.workspace = true

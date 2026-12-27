@@ -1,0 +1,67 @@
+Release Git adapter, macOS 27.3 arm64, 128 GiB, Apple Git 2.54.0.
+Each build ran the medium fixture first and stress second. Reverse order repeated using the saved executables.
+Cargo build output omitted. Git temporary directory warnings retained.
+
+1  Serial
+git: warning: confstr() failed with code 5: couldn't get path of DARWIN_USER_TEMP_DIR; using /tmp instead
+First history 200 n=1 median=144.7ms p95=144.7ms
+Git CLI status n=30 median=163.9ms p95=199.4ms
+Arbor snapshot n=30 median=227.1ms p95=252.7ms
+Repeat history 200 n=30 median=9.6ms p95=12.2ms
+100 KiB diff n=30 median=8.4ms p95=11.9ms
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.50s
+git: warning: confstr() failed with code 5: couldn't get path of DARWIN_USER_TEMP_DIR; using /tmp instead
+First history 200 n=1 median=664.3ms p95=664.3ms
+Git CLI status n=5 median=205.6ms p95=212.3ms
+Arbor snapshot n=5 median=358.1ms p95=473.8ms
+Repeat history 200 n=5 median=11.4ms p95=12.2ms
+100 KiB diff n=5 median=12.0ms p95=13.0ms
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 26.30s
+
+2  Concurrent
+git: warning: confstr() failed with code 5: couldn't get path of DARWIN_USER_TEMP_DIR; using /tmp instead
+First history 200 n=1 median=118.0ms p95=118.0ms
+Git CLI status n=30 median=160.8ms p95=195.8ms
+Arbor snapshot n=30 median=205.3ms p95=261.8ms
+Repeat history 200 n=30 median=10.0ms p95=14.1ms
+100 KiB diff n=30 median=9.1ms p95=12.6ms
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.03s
+git: warning: confstr() failed with code 5: couldn't get path of DARWIN_USER_TEMP_DIR; using /tmp instead
+First history 200 n=1 median=906.7ms p95=906.7ms
+Git CLI status n=5 median=380.1ms p95=440.2ms
+Arbor snapshot n=5 median=556.2ms p95=558.5ms
+Repeat history 200 n=5 median=16.2ms p95=16.9ms
+100 KiB diff n=5 median=17.9ms p95=20.4ms
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 36.17s
+
+3  Concurrent
+git: warning: confstr() failed with code 5: couldn't get path of DARWIN_USER_TEMP_DIR; using /tmp instead
+First history 200 n=1 median=198.8ms p95=198.8ms
+Git CLI status n=30 median=110.5ms p95=121.4ms
+Arbor snapshot n=30 median=176.4ms p95=233.9ms
+Repeat history 200 n=30 median=15.5ms p95=17.1ms
+100 KiB diff n=30 median=13.9ms p95=15.1ms
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.29s
+git: warning: confstr() failed with code 5: couldn't get path of DARWIN_USER_TEMP_DIR; using /tmp instead
+First history 200 n=1 median=847.8ms p95=847.8ms
+Git CLI status n=5 median=191.3ms p95=251.1ms
+Arbor snapshot n=5 median=347.2ms p95=405.2ms
+Repeat history 200 n=5 median=16.2ms p95=16.9ms
+100 KiB diff n=5 median=17.2ms p95=18.1ms
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 30.37s
+
+4  Serial
+git: warning: confstr() failed with code 5: couldn't get path of DARWIN_USER_TEMP_DIR; using /tmp instead
+First history 200 n=1 median=156.9ms p95=156.9ms
+Git CLI status n=30 median=26.9ms p95=30.1ms
+Arbor snapshot n=30 median=110.3ms p95=117.6ms
+Repeat history 200 n=30 median=14.5ms p95=16.3ms
+100 KiB diff n=30 median=12.9ms p95=14.7ms
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.29s
+git: warning: confstr() failed with code 5: couldn't get path of DARWIN_USER_TEMP_DIR; using /tmp instead
+First history 200 n=1 median=852.1ms p95=852.1ms
+Git CLI status n=5 median=297.7ms p95=306.9ms
+Arbor snapshot n=5 median=473.8ms p95=490.7ms
+Repeat history 200 n=5 median=14.4ms p95=14.9ms
+100 KiB diff n=5 median=15.3ms p95=18.3ms
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 31.50s

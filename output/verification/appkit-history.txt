@@ -1,0 +1,53 @@
+Arbor 0.1.0 · 27 December 2026 UTC · history parent menu and abbreviation run
+Release build on development host, arm64 macOS 27.3, Apple Git 2.54.0.
+Reader warning about DARWIN_USER_TEMP_DIR omitted. Git used /tmp. Timings in milliseconds.
+
+Medium reader
+Git CLI status n=30 median=115.5ms p95=122.4ms
+Arbor snapshot n=30 median=167.3ms p95=171.9ms
+History 200 n=30 median=110.5ms p95=114.3ms
+100 KiB diff n=30 median=8.6ms p95=9.4ms
+
+Stress reader
+Git CLI status n=5 median=188.5ms p95=191.7ms
+Arbor snapshot n=5 median=330.2ms p95=335.8ms
+History 200 n=5 median=601.1ms p95=608.4ms
+100 KiB diff n=5 median=12.6ms p95=12.8ms
+
+Medium AppKit
+external-save n=30 median=325.89 p95=336.71 max=345.02 ms
+find n=30 median=13.65 p95=15.13 max=15.29 ms
+first-patch n=1 median=39.76 p95=39.76 max=39.76 ms
+first-status n=1 median=282.89 p95=282.89 max=282.89 ms
+history n=30 median=137.54 p95=147.86 max=151.94 ms
+scroll n=300 median=2.31 p95=5.09 max=10.50 ms
+tick n=1070 median=0.07 p95=36.13 max=53.97 ms
+tick-cpu n=1070 median=0.07 p95=36.07 max=49.08 ms
+warm-patch n=30 median=24.52 p95=25.54 max=25.87 ms
+warm-status n=30 median=161.77 p95=166.42 max=168.09 ms
+Completed AppKit wakeups 206
+Live tables 0, snapshots 1 in 60 recorded views
+Live changes editors 0, storage 0 in 31 observations
+Live description editors 0, storage 0 in 31 observations
+Live history editors 0, storage 0 in 29 observations
+Live inspector editors 0, storage 0 in 29 observations
+
+Stress AppKit
+external-save n=5 median=626.78 p95=634.98 max=634.98 ms
+find n=5 median=14.00 p95=15.06 max=15.06 ms
+first-patch n=1 median=36.54 p95=36.54 max=36.54 ms
+first-preview n=1 median=420.25 p95=420.25 max=420.25 ms
+first-status n=1 median=636.34 p95=636.34 max=636.34 ms
+history n=5 median=624.28 p95=637.66 max=637.66 ms
+scroll n=50 median=2.32 p95=4.26 max=5.26 ms
+tick n=364 median=0.05 p95=7.91 max=50.37 ms
+tick-cpu n=364 median=0.05 p95=7.74 max=48.98 ms
+warm-patch n=5 median=25.47 p95=25.92 max=25.92 ms
+warm-preview n=5 median=286.50 p95=294.51 max=294.51 ms
+warm-status n=5 median=479.45 p95=481.98 max=481.98 ms
+Completed AppKit wakeups 38
+Live tables 0, snapshots 1 in 10 recorded views
+Live changes editors 0, storage 0 in 6 observations
+Live description editors 0, storage 0 in 6 observations
+Live history editors 0, storage 0 in 4 observations
+Live inspector editors 0, storage 0 in 4 observations

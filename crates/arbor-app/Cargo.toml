@@ -1,0 +1,12 @@
+[package]
+name = "arbor-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+arbor-domain.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+notify = "8"

@@ -1,0 +1,301 @@
+first-1
+BENCH_START
+first-status n=1 median=354.06 p95=354.06 max=354.06 ms
+tick n=8 median=0.00 p95=55.12 max=55.12 ms
+tick-cpu n=8 median=0.00 p95=53.70 max=53.70 ms
+Completed AppKit wakeups 4
+Live tables 0, snapshots 0 in 0 recorded views
+
+first-2
+BENCH_START
+first-status n=1 median=367.25 p95=367.25 max=367.25 ms
+tick n=9 median=0.00 p95=50.07 max=50.07 ms
+tick-cpu n=9 median=0.00 p95=48.56 max=48.56 ms
+Completed AppKit wakeups 4
+Live tables 0, snapshots 0 in 0 recorded views
+
+first-3
+BENCH_START
+first-status n=1 median=316.72 p95=316.72 max=316.72 ms
+tick n=7 median=0.00 p95=53.13 max=53.13 ms
+tick-cpu n=7 median=0.00 p95=51.68 max=51.68 ms
+Completed AppKit wakeups 4
+Live tables 0, snapshots 0 in 0 recorded views
+
+first-4
+BENCH_START
+first-status n=1 median=368.88 p95=368.88 max=368.88 ms
+tick n=9 median=0.00 p95=49.92 max=49.92 ms
+tick-cpu n=9 median=0.00 p95=48.40 max=48.40 ms
+Completed AppKit wakeups 4
+Live tables 0, snapshots 0 in 0 recorded views
+
+first-5
+BENCH_START
+first-status n=1 median=276.26 p95=276.26 max=276.26 ms
+tick n=6 median=0.01 p95=51.26 max=51.26 ms
+tick-cpu n=6 median=0.01 p95=49.09 max=49.09 ms
+Completed AppKit wakeups 4
+Live tables 0, snapshots 0 in 0 recorded views
+
+current-medium
+BENCH_START
+Heap in use 16786 KiB, reserved 77824 KiB, blocks 130034
+CYCLE 0 RSS 130784
+Heap in use 17299 KiB, reserved 81920 KiB, blocks 139045
+CYCLE 1 RSS 131232
+Heap in use 17415 KiB, reserved 90112 KiB, blocks 139173
+CYCLE 2 RSS 131792
+Heap in use 17532 KiB, reserved 94208 KiB, blocks 139384
+CYCLE 3 RSS 139840
+Heap in use 17616 KiB, reserved 94208 KiB, blocks 139564
+CYCLE 4 RSS 140096
+Heap in use 17681 KiB, reserved 94208 KiB, blocks 139736
+CYCLE 5 RSS 139760
+Heap in use 17709 KiB, reserved 94208 KiB, blocks 139822
+CYCLE 6 RSS 139824
+Heap in use 17791 KiB, reserved 98304 KiB, blocks 140055
+CYCLE 7 RSS 131744
+Heap in use 17809 KiB, reserved 98304 KiB, blocks 140165
+CYCLE 8 RSS 139920
+Heap in use 17832 KiB, reserved 98304 KiB, blocks 140462
+CYCLE 9 RSS 139840
+Heap in use 17858 KiB, reserved 98304 KiB, blocks 140714
+CYCLE 10 RSS 132192
+Heap in use 17868 KiB, reserved 98304 KiB, blocks 140844
+CYCLE 11 RSS 140112
+Heap in use 17891 KiB, reserved 98304 KiB, blocks 141108
+CYCLE 12 RSS 140160
+Heap in use 17910 KiB, reserved 98304 KiB, blocks 141211
+CYCLE 13 RSS 140032
+Heap in use 17911 KiB, reserved 98304 KiB, blocks 141307
+CYCLE 14 RSS 139984
+Heap in use 17958 KiB, reserved 98304 KiB, blocks 141700
+CYCLE 15 RSS 140208
+Heap in use 17939 KiB, reserved 98304 KiB, blocks 141642
+CYCLE 16 RSS 140288
+Heap in use 17970 KiB, reserved 98304 KiB, blocks 141990
+CYCLE 17 RSS 132176
+Heap in use 17997 KiB, reserved 98304 KiB, blocks 142171
+CYCLE 18 RSS 140256
+Heap in use 18003 KiB, reserved 98304 KiB, blocks 142363
+CYCLE 19 RSS 140128
+Heap in use 18007 KiB, reserved 98304 KiB, blocks 142454
+CYCLE 20 RSS 140432
+Heap in use 18029 KiB, reserved 98304 KiB, blocks 142736
+CYCLE 21 RSS 140336
+Heap in use 18041 KiB, reserved 98304 KiB, blocks 142945
+CYCLE 22 RSS 140480
+Heap in use 18048 KiB, reserved 98304 KiB, blocks 143146
+CYCLE 23 RSS 140272
+Heap in use 18071 KiB, reserved 98304 KiB, blocks 143320
+CYCLE 24 RSS 140464
+Heap in use 18065 KiB, reserved 98304 KiB, blocks 143394
+CYCLE 25 RSS 132656
+Heap in use 18092 KiB, reserved 98304 KiB, blocks 143640
+CYCLE 26 RSS 140496
+Heap in use 18101 KiB, reserved 98304 KiB, blocks 143854
+CYCLE 27 RSS 140768
+Heap in use 18127 KiB, reserved 98304 KiB, blocks 144176
+CYCLE 28 RSS 140448
+Heap in use 18125 KiB, reserved 98304 KiB, blocks 144279
+CYCLE 29 RSS 140416
+Heap in use 18165 KiB, reserved 98304 KiB, blocks 144462
+CYCLE 30 RSS 140656
+Heap in use 17993 KiB, reserved 102400 KiB, blocks 143769
+CYCLE 31 RSS 125952
+Heap in use 18030 KiB, reserved 102400 KiB, blocks 144113
+CYCLE 32 RSS 126064
+Heap in use 18029 KiB, reserved 102400 KiB, blocks 144238
+CYCLE 33 RSS 126016
+Heap in use 18076 KiB, reserved 102400 KiB, blocks 144601
+CYCLE 34 RSS 126096
+Heap in use 18087 KiB, reserved 102400 KiB, blocks 144785
+CYCLE 35 RSS 126416
+Heap in use 18077 KiB, reserved 102400 KiB, blocks 144983
+CYCLE 36 RSS 126480
+Heap in use 18064 KiB, reserved 102400 KiB, blocks 144984
+CYCLE 37 RSS 126448
+Heap in use 18075 KiB, reserved 102400 KiB, blocks 145195
+CYCLE 38 RSS 126432
+Heap in use 18141 KiB, reserved 102400 KiB, blocks 145586
+CYCLE 39 RSS 126752
+Heap in use 18102 KiB, reserved 102400 KiB, blocks 145510
+CYCLE 40 RSS 126544
+Slow Scroll(7) wall=102.90 cpu=11.04 ms
+Slow "full callback" wall=102.95 cpu=11.09 ms
+Heap in use 18125 KiB, reserved 102400 KiB, blocks 145828
+CYCLE 41 RSS 126624
+Heap in use 18151 KiB, reserved 102400 KiB, blocks 146052
+CYCLE 42 RSS 126800
+Heap in use 18168 KiB, reserved 102400 KiB, blocks 146275
+CYCLE 43 RSS 126544
+Heap in use 18144 KiB, reserved 102400 KiB, blocks 146323
+CYCLE 44 RSS 126752
+Heap in use 18171 KiB, reserved 102400 KiB, blocks 146699
+CYCLE 45 RSS 126528
+Heap in use 18184 KiB, reserved 102400 KiB, blocks 146921
+CYCLE 46 RSS 126912
+Heap in use 18163 KiB, reserved 102400 KiB, blocks 146881
+CYCLE 47 RSS 126624
+Heap in use 18197 KiB, reserved 102400 KiB, blocks 147151
+CYCLE 48 RSS 126848
+Heap in use 18197 KiB, reserved 102400 KiB, blocks 147413
+CYCLE 49 RSS 126880
+Heap in use 18235 KiB, reserved 102400 KiB, blocks 147756
+CYCLE 50 RSS 126656
+Heap in use 18234 KiB, reserved 102400 KiB, blocks 147848
+CYCLE 51 RSS 126928
+Heap in use 18240 KiB, reserved 102400 KiB, blocks 147974
+CYCLE 52 RSS 126768
+Heap in use 18257 KiB, reserved 102400 KiB, blocks 148221
+CYCLE 53 RSS 126864
+Heap in use 18246 KiB, reserved 102400 KiB, blocks 148239
+CYCLE 54 RSS 126720
+Heap in use 18273 KiB, reserved 102400 KiB, blocks 148592
+CYCLE 55 RSS 126864
+Heap in use 18308 KiB, reserved 102400 KiB, blocks 148817
+CYCLE 56 RSS 126944
+Heap in use 18318 KiB, reserved 102400 KiB, blocks 149026
+CYCLE 57 RSS 126800
+Heap in use 18324 KiB, reserved 102400 KiB, blocks 149071
+CYCLE 58 RSS 126832
+Heap in use 18355 KiB, reserved 102400 KiB, blocks 149456
+CYCLE 59 RSS 127040
+Heap in use 18335 KiB, reserved 102400 KiB, blocks 149530
+CYCLE 60 RSS 126960
+Heap in use 18326 KiB, reserved 102400 KiB, blocks 149592
+CYCLE 61 RSS 126992
+Heap in use 18370 KiB, reserved 102400 KiB, blocks 150007
+CYCLE 62 RSS 127008
+Heap in use 18369 KiB, reserved 102400 KiB, blocks 150121
+CYCLE 63 RSS 126992
+Heap in use 18387 KiB, reserved 102400 KiB, blocks 150389
+CYCLE 64 RSS 126864
+Heap in use 18391 KiB, reserved 102400 KiB, blocks 150496
+CYCLE 65 RSS 126816
+Heap in use 18397 KiB, reserved 102400 KiB, blocks 150633
+CYCLE 66 RSS 127136
+Heap in use 18418 KiB, reserved 102400 KiB, blocks 150818
+CYCLE 67 RSS 126912
+Heap in use 18416 KiB, reserved 102400 KiB, blocks 151043
+CYCLE 68 RSS 127120
+Heap in use 18502 KiB, reserved 102400 KiB, blocks 151348
+CYCLE 69 RSS 127104
+Heap in use 18513 KiB, reserved 102400 KiB, blocks 151437
+CYCLE 70 RSS 127120
+Heap in use 18534 KiB, reserved 102400 KiB, blocks 151756
+CYCLE 71 RSS 127184
+Heap in use 18529 KiB, reserved 102400 KiB, blocks 151842
+CYCLE 72 RSS 126912
+Heap in use 18497 KiB, reserved 102400 KiB, blocks 151793
+CYCLE 73 RSS 127328
+Heap in use 18539 KiB, reserved 102400 KiB, blocks 152294
+CYCLE 74 RSS 127312
+Heap in use 18555 KiB, reserved 102400 KiB, blocks 152507
+CYCLE 75 RSS 127344
+Heap in use 18548 KiB, reserved 102400 KiB, blocks 152580
+CYCLE 76 RSS 127296
+Heap in use 18554 KiB, reserved 102400 KiB, blocks 152723
+CYCLE 77 RSS 127280
+Heap in use 18583 KiB, reserved 102400 KiB, blocks 152992
+CYCLE 78 RSS 127824
+Heap in use 18615 KiB, reserved 102400 KiB, blocks 153239
+CYCLE 79 RSS 127680
+Heap in use 18630 KiB, reserved 102400 KiB, blocks 153470
+CYCLE 80 RSS 127888
+Heap in use 18649 KiB, reserved 102400 KiB, blocks 153654
+CYCLE 81 RSS 127680
+Heap in use 18631 KiB, reserved 102400 KiB, blocks 153727
+CYCLE 82 RSS 127808
+Heap in use 18626 KiB, reserved 102400 KiB, blocks 153821
+CYCLE 83 RSS 127680
+Heap in use 18660 KiB, reserved 102400 KiB, blocks 154233
+CYCLE 84 RSS 127936
+Heap in use 18654 KiB, reserved 102400 KiB, blocks 154297
+CYCLE 85 RSS 127696
+Heap in use 18669 KiB, reserved 102400 KiB, blocks 154572
+CYCLE 86 RSS 127792
+Heap in use 18681 KiB, reserved 102400 KiB, blocks 154664
+CYCLE 87 RSS 127504
+Heap in use 18687 KiB, reserved 102400 KiB, blocks 154966
+CYCLE 88 RSS 127872
+Heap in use 18722 KiB, reserved 102400 KiB, blocks 155087
+CYCLE 89 RSS 127808
+Heap in use 18732 KiB, reserved 102400 KiB, blocks 155369
+CYCLE 90 RSS 127968
+Heap in use 18733 KiB, reserved 102400 KiB, blocks 155509
+CYCLE 91 RSS 128096
+Heap in use 18738 KiB, reserved 102400 KiB, blocks 155680
+CYCLE 92 RSS 127888
+Heap in use 18742 KiB, reserved 102400 KiB, blocks 155830
+CYCLE 93 RSS 127936
+Heap in use 18765 KiB, reserved 102400 KiB, blocks 156044
+CYCLE 94 RSS 127808
+Heap in use 18756 KiB, reserved 102400 KiB, blocks 156158
+CYCLE 95 RSS 128016
+Heap in use 18783 KiB, reserved 102400 KiB, blocks 156521
+CYCLE 96 RSS 128096
+Heap in use 18803 KiB, reserved 102400 KiB, blocks 156696
+CYCLE 97 RSS 128096
+Heap in use 18802 KiB, reserved 102400 KiB, blocks 156817
+CYCLE 98 RSS 128064
+Heap in use 18797 KiB, reserved 102400 KiB, blocks 157014
+CYCLE 99 RSS 127968
+Heap in use 18817 KiB, reserved 102400 KiB, blocks 157199
+CYCLE 100 RSS 128080
+Heap in use 15085 KiB, reserved 102400 KiB, blocks 114511
+IDLE 1 RSS 123328
+Heap in use 15085 KiB, reserved 102400 KiB, blocks 114508
+IDLE 5 RSS 123328
+Heap in use 15044 KiB, reserved 102400 KiB, blocks 114458
+IDLE 15 RSS 123184
+external-save n=100 median=339.47 p95=422.15 max=481.03 ms
+find n=100 median=14.19 p95=14.88 max=16.09 ms
+first-patch n=1 median=34.06 p95=34.06 max=34.06 ms
+first-status n=1 median=279.00 p95=279.00 max=279.00 ms
+history n=100 median=142.15 p95=148.07 max=150.71 ms
+scroll n=1000 median=7.52 p95=11.06 max=102.89 ms
+tick n=2961 median=1.89 p95=37.01 max=102.95 ms
+tick-cpu n=2961 median=1.61 p95=36.92 max=51.55 ms
+warm-patch n=100 median=19.84 p95=21.57 max=22.60 ms
+warm-status n=100 median=203.29 p95=219.74 max=222.04 ms
+Completed AppKit wakeups 680
+Live tables 0, snapshots 0 in 201 recorded views
+Live changes editors 0, storage 0 in 101 observations
+Live description editors 0, storage 0 in 101 observations
+Live history editors 0, storage 0 in 100 observations
+Live inspector editors 0, storage 0 in 100 observations
+
+current-stress
+BENCH_START
+Heap in use 21831 KiB, reserved 77824 KiB, blocks 178128
+CYCLE 0
+Heap in use 22368 KiB, reserved 86016 KiB, blocks 187929
+CYCLE 1
+Heap in use 22484 KiB, reserved 86016 KiB, blocks 188199
+CYCLE 2
+Heap in use 22551 KiB, reserved 90112 KiB, blocks 188407
+CYCLE 3
+Heap in use 22636 KiB, reserved 90112 KiB, blocks 188645
+CYCLE 4
+Heap in use 22722 KiB, reserved 90112 KiB, blocks 188903
+CYCLE 5
+external-save n=5 median=493.12 p95=497.00 max=497.00 ms
+find n=5 median=14.18 p95=15.44 max=15.44 ms
+first-patch n=1 median=32.84 p95=32.84 max=32.84 ms
+first-preview n=1 median=284.13 p95=284.13 max=284.13 ms
+first-status n=1 median=487.27 p95=487.27 max=487.27 ms
+history n=5 median=640.98 p95=655.05 max=655.05 ms
+scroll n=50 median=2.31 p95=4.22 max=5.51 ms
+tick n=322 median=0.04 p95=8.65 max=52.23 ms
+tick-cpu n=322 median=0.04 p95=8.61 max=50.87 ms
+warm-patch n=5 median=21.15 p95=21.24 max=21.24 ms
+warm-preview n=5 median=153.39 p95=154.22 max=154.22 ms
+warm-status n=5 median=350.19 p95=351.43 max=351.43 ms
+Completed AppKit wakeups 39
+Live tables 0, snapshots 1 in 10 recorded views
+Live changes editors 0, storage 0 in 6 observations
+Live description editors 0, storage 0 in 6 observations
+Live history editors 0, storage 0 in 4 observations
+Live inspector editors 0, storage 0 in 4 observations

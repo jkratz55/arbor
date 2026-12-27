@@ -1,0 +1,77 @@
+--active
+BENCH_START
+Using a user-initiated activity while the fixture is running.
+Heap in use 16915 KiB, reserved 73728 KiB, blocks 134044
+CYCLE 0 RSS 85696
+Heap in use 18395 KiB, reserved 77824 KiB, blocks 146367
+CYCLE 1 RSS 134144
+Heap in use 18877 KiB, reserved 77824 KiB, blocks 149247
+CYCLE 2 RSS 134432
+Heap in use 19313 KiB, reserved 77824 KiB, blocks 152203
+CYCLE 3 RSS 134912
+Heap in use 19765 KiB, reserved 77824 KiB, blocks 154948
+CYCLE 4 RSS 135152
+Heap in use 20105 KiB, reserved 81920 KiB, blocks 157668
+CYCLE 5 RSS 135744
+Heap in use 20520 KiB, reserved 81920 KiB, blocks 160784
+CYCLE 6 RSS 135712
+Heap in use 20926 KiB, reserved 81920 KiB, blocks 163603
+CYCLE 7 RSS 136128
+Heap in use 21276 KiB, reserved 81920 KiB, blocks 166526
+CYCLE 8 RSS 136208
+Heap in use 21644 KiB, reserved 81920 KiB, blocks 169404
+CYCLE 9 RSS 136784
+Heap in use 21990 KiB, reserved 81920 KiB, blocks 172240
+CYCLE 10 RSS 137216
+Heap in use 22337 KiB, reserved 81920 KiB, blocks 175029
+CYCLE 11 RSS 137664
+Heap in use 22730 KiB, reserved 81920 KiB, blocks 178043
+CYCLE 12 RSS 138000
+Heap in use 23061 KiB, reserved 81920 KiB, blocks 180791
+CYCLE 13 RSS 137872
+Heap in use 23412 KiB, reserved 90112 KiB, blocks 183464
+CYCLE 14 RSS 138656
+Heap in use 23796 KiB, reserved 90112 KiB, blocks 186666
+CYCLE 15 RSS 139552
+Heap in use 24259 KiB, reserved 94208 KiB, blocks 189634
+CYCLE 16 RSS 139424
+Heap in use 24712 KiB, reserved 94208 KiB, blocks 192564
+CYCLE 17 RSS 140336
+Heap in use 25097 KiB, reserved 94208 KiB, blocks 195478
+CYCLE 18 RSS 140464
+Heap in use 25482 KiB, reserved 94208 KiB, blocks 198433
+CYCLE 19 RSS 141360
+Heap in use 25844 KiB, reserved 94208 KiB, blocks 201228
+CYCLE 20 RSS 141120
+Heap in use 26207 KiB, reserved 94208 KiB, blocks 204137
+CYCLE 21 RSS 142000
+Heap in use 26558 KiB, reserved 98304 KiB, blocks 206976
+CYCLE 22 RSS 142032
+Heap in use 26923 KiB, reserved 102400 KiB, blocks 209897
+CYCLE 23 RSS 142752
+Heap in use 27315 KiB, reserved 102400 KiB, blocks 212945
+CYCLE 24 RSS 143520
+Heap in use 27657 KiB, reserved 102400 KiB, blocks 215652
+CYCLE 25 RSS 143808
+Heap in use 28067 KiB, reserved 106496 KiB, blocks 218742
+CYCLE 26 RSS 144288
+Heap in use 28431 KiB, reserved 106496 KiB, blocks 221503
+CYCLE 27 RSS 144592
+Heap in use 28770 KiB, reserved 106496 KiB, blocks 224301
+CYCLE 28 RSS 145120
+Heap in use 29051 KiB, reserved 106496 KiB, blocks 226750
+CYCLE 29 RSS 141456
+Heap in use 29413 KiB, reserved 106496 KiB, blocks 229723
+CYCLE 30 RSS 141920
+external-save n=30 median=331.83 p95=501.28 max=610.11 ms
+find n=30 median=15.09 p95=16.47 max=16.50 ms
+first-patch n=1 median=34.66 p95=34.66 max=34.66 ms
+first-status n=1 median=295.77 p95=295.77 max=295.77 ms
+history n=30 median=166.04 p95=167.30 max=198.79 ms
+scroll n=300 median=2.17 p95=2.79 max=4.02 ms
+tick n=891 median=1.60 p95=36.57 max=53.12 ms
+tick-cpu n=891 median=1.60 p95=36.52 max=51.78 ms
+warm-patch n=30 median=33.63 p95=34.75 max=115.44 ms
+warm-status n=30 median=156.02 p95=196.21 max=296.16 ms
+Live tables 0, snapshots 1 in 60 recorded views including current checkout
+RSS peak 149376 children peak 44000 count 3

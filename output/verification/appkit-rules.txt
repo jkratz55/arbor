@@ -1,0 +1,88 @@
+BENCH_START
+Slow "full callback" wall=62.32 cpu=61.36 ms
+Heap in use 21831 KiB, reserved 90112 KiB, blocks 171407
+CYCLE 0
+Heap in use 23210 KiB, reserved 94208 KiB, blocks 180922
+CYCLE 1
+Heap in use 23373 KiB, reserved 98304 KiB, blocks 181228
+CYCLE 2
+Heap in use 23503 KiB, reserved 98304 KiB, blocks 181465
+CYCLE 3
+Heap in use 23650 KiB, reserved 98304 KiB, blocks 181736
+CYCLE 4
+Heap in use 23868 KiB, reserved 98304 KiB, blocks 181972
+CYCLE 5
+Heap in use 23863 KiB, reserved 98304 KiB, blocks 182204
+CYCLE 6
+Heap in use 23900 KiB, reserved 98304 KiB, blocks 182498
+CYCLE 7
+Heap in use 23919 KiB, reserved 98304 KiB, blocks 182717
+CYCLE 8
+Heap in use 23943 KiB, reserved 98304 KiB, blocks 183064
+CYCLE 9
+Heap in use 23973 KiB, reserved 98304 KiB, blocks 183351
+CYCLE 10
+Heap in use 24000 KiB, reserved 98304 KiB, blocks 183556
+CYCLE 11
+Heap in use 23993 KiB, reserved 98304 KiB, blocks 183645
+CYCLE 12
+Heap in use 24036 KiB, reserved 102400 KiB, blocks 184111
+CYCLE 13
+Heap in use 24055 KiB, reserved 102400 KiB, blocks 184288
+CYCLE 14
+Heap in use 24084 KiB, reserved 102400 KiB, blocks 184616
+CYCLE 15
+Heap in use 24040 KiB, reserved 102400 KiB, blocks 184729
+CYCLE 16
+Heap in use 24092 KiB, reserved 102400 KiB, blocks 185089
+CYCLE 17
+Heap in use 24092 KiB, reserved 102400 KiB, blocks 185196
+CYCLE 18
+Heap in use 24136 KiB, reserved 102400 KiB, blocks 185648
+CYCLE 19
+Heap in use 24134 KiB, reserved 102400 KiB, blocks 185806
+CYCLE 20
+Heap in use 24155 KiB, reserved 102400 KiB, blocks 186009
+CYCLE 21
+Heap in use 24167 KiB, reserved 106496 KiB, blocks 186276
+CYCLE 22
+Heap in use 24166 KiB, reserved 106496 KiB, blocks 186439
+CYCLE 23
+Heap in use 24181 KiB, reserved 106496 KiB, blocks 186699
+CYCLE 24
+Heap in use 24216 KiB, reserved 106496 KiB, blocks 187099
+CYCLE 25
+Heap in use 24212 KiB, reserved 106496 KiB, blocks 187213
+CYCLE 26
+Heap in use 24234 KiB, reserved 106496 KiB, blocks 187569
+CYCLE 27
+Heap in use 24262 KiB, reserved 106496 KiB, blocks 187796
+CYCLE 28
+Heap in use 24307 KiB, reserved 106496 KiB, blocks 188087
+CYCLE 29
+Heap in use 24321 KiB, reserved 106496 KiB, blocks 188341
+CYCLE 30
+Heap in use 20394 KiB, reserved 106496 KiB, blocks 144441
+IDLE 1
+Heap in use 20368 KiB, reserved 106496 KiB, blocks 144181
+IDLE 5
+Heap in use 19727 KiB, reserved 106496 KiB, blocks 142583
+IDLE 15
+external-save n=30 median=386.63 p95=409.19 max=428.61 ms
+find n=30 median=16.42 p95=17.82 max=20.08 ms
+first-history n=1 median=156.07 p95=156.07 max=156.07 ms
+first-patch n=1 median=51.35 p95=51.35 max=51.35 ms
+first-status n=1 median=481.15 p95=481.15 max=481.15 ms
+history n=30 median=68.61 p95=71.91 max=156.07 ms
+scroll n=300 median=2.37 p95=3.14 max=8.36 ms
+tick n=1570 median=0.04 p95=15.29 max=62.32 ms
+tick-cpu n=1570 median=0.04 p95=14.70 max=61.36 ms
+warm-history n=29 median=68.57 p95=71.51 max=71.91 ms
+warm-patch n=30 median=25.84 p95=29.54 max=31.01 ms
+warm-status n=30 median=236.42 p95=281.95 max=286.32 ms
+Completed AppKit wakeups 212
+Live tables 0, snapshots 0 in 61 recorded views
+Live changes editors 0, storage 0 in 31 observations
+Live description editors 0, storage 0 in 31 observations
+Live history editors 0, storage 0 in 30 observations
+Live inspector editors 0, storage 0 in 30 observations

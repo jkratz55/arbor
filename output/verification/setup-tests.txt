@@ -1,0 +1,44 @@
+Arbor 0.1.0 recovery checks on macOS 27.3 arm64 with Apple Git 2.54.0
+27 December 2026 UTC, Rust 1.101.0, disposable repositories
+
+Optimized test profile
+cargo test --release --offline --locked -p arbor-git --lib setup::
+cargo test --release --offline --locked -p arbor-git --test sessions -- interrupted_clone moved_create recorded_clone setup_stops_before_git setup_requires
+
+PASS  interrupted_clone_is_reviewable_across_process_exit_without_retry
+PASS  moved_create_guards_nested_repositories_and_survives_incomplete_dismissal
+PASS  recorded_clone_publishes_the_requested_root_before_trust
+PASS  setup::publication_tests::clone_does_not_offer_an_unexpected_index_or_commit_after_hooks
+PASS  setup::publication_tests::clone_handles_unborn_heads_gitlinks_and_literal_tree_entries
+PASS  setup::publication_tests::clone_never_writes_through_a_reused_destination_during_transfer
+PASS  setup::publication_tests::clone_observes_path_specific_filters_and_hooks_at_the_approved_root
+PASS  setup::publication_tests::clone_preserves_late_files_and_competing_index_during_checkout
+PASS  setup::publication_tests::clone_rejects_a_redirected_worktree_before_writing_files
+PASS  setup::publication_tests::competing_init_cannot_be_reinitialized_even_on_the_same_branch
+PASS  setup::publication_tests::create_preserves_templates_and_leaves_no_temporary_files
+PASS  setup::publication_tests::init_refuses_a_prepopulated_branch_or_index
+PASS  setup::publication_tests::late_file_in_empty_project_and_interrupted_init_keep_unpublished_files
+PASS  setup::publication_tests::moving_the_target_during_init_never_initializes_its_replacement
+PASS  setup::publication_tests::reftable_setup_verifies_the_symbolic_branch_for_create_and_clone
+PASS  setup::publication_tests::setup_child_stays_in_the_reviewed_directory_across_a_prelaunch_move
+PASS  setup::tests::checkout_failure_preserves_the_clone_and_its_commit
+PASS  setup::tests::existing_folder_setup_rejects_new_files_replacement_and_branch_change
+PASS  setup::tests::failed_smudge_reports_completed_transfer_without_retrying_checkout
+PASS  setup::tests::reject_credentials_options_and_remote_helpers
+PASS  setup::tests::setup_fresh_and_clone
+PASS  setup::tests::setup_preserves_approved_names_and_checks_defaults_without_writing_on_rejection
+PASS  setup::tests::setup_review_is_read_only_and_rechecks_resolved_parent_and_url
+PASS  setup_requires_durable_intent_and_protects_the_unfinished_folder
+PASS  setup_stops_before_git_if_recording_directory_fails
+
+Repeated 20 times in the standard test profile
+cargo test --offline --locked -p arbor-git --lib -- clone_never_writes clone_observes_path clone_preserves_late
+cargo test --offline --locked -p arbor-git --test sessions -- interrupted_clone recorded_clone moved_create setup_stops_before_git
+
+PASS  20 of 20  interrupted_clone_is_reviewable_across_process_exit_without_retry
+PASS  20 of 20  moved_create_guards_nested_repositories_and_survives_incomplete_dismissal
+PASS  20 of 20  recorded_clone_publishes_the_requested_root_before_trust
+PASS  20 of 20  setup::publication_tests::clone_never_writes_through_a_reused_destination_during_transfer
+PASS  20 of 20  setup::publication_tests::clone_observes_path_specific_filters_and_hooks_at_the_approved_root
+PASS  20 of 20  setup::publication_tests::clone_preserves_late_files_and_competing_index_during_checkout
+PASS  20 of 20  setup_stops_before_git_if_recording_directory_fails

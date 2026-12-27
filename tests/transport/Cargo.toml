@@ -1,0 +1,31 @@
+# Standalone opt-in integration fixture. Its server dependencies never enter
+# the product's workspace, lockfile, offline CI bundle or release binary.
+[workspace]
+resolver = "3"
+
+[package]
+name = "arbor-transport-check"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101"
+publish = false
+
+[[test]]
+name = "authenticated"
+path = "authenticated.rs"
+
+[dev-dependencies]
+arbor-app = { path = "../../crates/arbor-app" }
+arbor-domain = { path = "../../crates/arbor-domain" }
+arbor-fixtures = { path = "../../crates/arbor-fixtures" }
+arbor-git = { path = "../../crates/arbor-git" }
+arbor-store = { path = "../../crates/arbor-store" }
+anyhow = "1"
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["ring","pem"] }
+russh = { version = "0.67.1", default-features = false, features = ["ring"] }
+tokio = { version = "1", features = ["rt-multi-thread", "process", "io-util", "net", "time", "sync", "macros"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs","tls12"] }

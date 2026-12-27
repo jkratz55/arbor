@@ -1,0 +1,134 @@
+use crate::Oid;
+use std::collections::HashSet;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verb {
+    Pick,
+    Drop,
+    Reword,
+    Fixup,
+    Squash,
+}
+impl Verb {
+    pub fn opcode(self) -> &'static str {
+        match self {
+            Self::Pick => "pick",
+            Self::Drop => "drop",
+            Self::Reword => "reword",
+            Self::Fixup => "fixup",
+            Self::Squash => "squash",
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    pub id: Oid,
+    pub subject: String,
+    pub original_message: String,
+    pub verb: Verb,
+    pub message: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Series {
+    pub base: Oid,
+    pub target: Oid,
+    pub original: Vec<Oid>,
+    pub steps: Vec<Step>,
+}
+impl Series {
+    pub fn validate(&self) -> Result<usize, &'static str> {
+        let mut allowed = self.original.iter().collect::<HashSet<_>>();
+        if allowed.len() != self.original.len() || self.steps.len() != allowed.len() {
+            return Err("Replay range changed.");
+        }
+        let mut survivors = 0;
+        for step in &self.steps {
+            if !allowed.remove(&step.id) {
+                return Err("Commit missing or duplicated.");
+            }
+            match step.verb {
+                Verb::Pick | Verb::Reword => survivors += 1,
+                Verb::Fixup | Verb::Squash if survivors == 0 => {
+                    return Err("The first surviving commit cannot be combined.");
+                }
+                _ => {}
+            }
+            if matches!(step.verb, Verb::Reword | Verb::Squash)
+                && step
+                    .message
+                    .as_ref()
+                    .is_none_or(|m| m.trim().is_empty() || m.contains('\0') || m.len() > 65536)
+            {
+                return Err("Provide a replacement message.");
+            }
+        }
+        if survivors == 0 {
+            return Err("Keep at least one commit.");
+        }
+        Ok(survivors)
+    }
+}
+
+/// Bounded, read-only summary of Git's current sequencer. Commands from Git
+/// are never treated as instructions for the GUI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stop {
+    pub branch: Option<Vec<u8>>,
+    pub original: Option<Oid>,
+    pub onto: Option<Oid>,
+    pub current: Option<String>,
+    pub remaining: Vec<(String, Option<Oid>)>,
+    pub blocked: Option<&'static str>,
+}
+
+impl crate::Snapshot {
+    pub fn resolution_allowed(&self) -> bool {
+        !self.repo.bare
+            && matches!(
+                self.operation,
+                crate::Operation::Merge
+                    | crate::Operation::CherryPick
+                    | crate::Operation::Revert
+                    | crate::Operation::Rebase
+                    | crate::Operation::Unmerged
+            )
+    }
+
+    pub fn skip_allowed(&self) -> bool {
+        self.sequence_commit.is_some()
+            && match self.operation {
+                crate::Operation::Rebase => self
+                    .rebase_stop
+                    .as_ref()
+                    .is_some_and(|v| v.blocked.is_none()),
+                crate::Operation::CherryPick => true,
+                _ => false,
+            }
+    }
+
+    pub fn continue_allowed(&self) -> bool {
+        if self
+            .status
+            .changes
+            .iter()
+            .any(|c| c.side == crate::Side::Conflict)
+        {
+            return false;
+        }
+        match self.operation {
+            crate::Operation::Merge => {
+                self.merge_parent.is_some() && self.prepared_message.is_some()
+            }
+            crate::Operation::Rebase => self.skip_allowed(),
+            crate::Operation::CherryPick | crate::Operation::Revert => {
+                self.sequence_commit.is_some()
+                    && self.prepared_message.is_some()
+                    && self
+                        .status
+                        .changes
+                        .iter()
+                        .any(|c| c.side == crate::Side::Staged)
+            }
+            _ => false,
+        }
+    }
+}

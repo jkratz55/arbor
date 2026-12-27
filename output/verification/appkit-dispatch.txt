@@ -1,0 +1,146 @@
+first-1
+BENCH_START
+first-status n=1 median=313.51 p95=313.51 max=313.51 ms
+tick n=8 median=0.01 p95=52.42 max=52.42 ms
+tick-cpu n=8 median=0.00 p95=51.27 max=51.27 ms
+Live tables 0, snapshots 0 in 0 recorded views including current checkout
+
+first-2
+BENCH_START
+first-status n=1 median=381.35 p95=381.35 max=381.35 ms
+tick n=10 median=0.00 p95=49.40 max=49.40 ms
+tick-cpu n=10 median=0.00 p95=47.89 max=47.89 ms
+Live tables 0, snapshots 0 in 0 recorded views including current checkout
+
+first-3
+BENCH_START
+first-status n=1 median=270.11 p95=270.11 max=270.11 ms
+tick n=7 median=0.00 p95=51.80 max=51.80 ms
+tick-cpu n=7 median=0.00 p95=49.50 max=49.50 ms
+Live tables 0, snapshots 0 in 0 recorded views including current checkout
+
+first-4
+BENCH_START
+first-status n=1 median=332.86 p95=332.86 max=332.86 ms
+tick n=9 median=0.00 p95=48.95 max=48.95 ms
+tick-cpu n=9 median=0.00 p95=47.43 max=47.43 ms
+Live tables 0, snapshots 0 in 0 recorded views including current checkout
+
+first-5
+BENCH_START
+first-status n=1 median=364.72 p95=364.72 max=364.72 ms
+tick n=10 median=0.00 p95=48.71 max=48.71 ms
+tick-cpu n=10 median=0.00 p95=47.22 max=47.22 ms
+Live tables 0, snapshots 0 in 0 recorded views including current checkout
+
+current-medium
+BENCH_START
+Heap in use 17030 KiB, reserved 73728 KiB, blocks 131801
+CYCLE 0
+Heap in use 17975 KiB, reserved 73728 KiB, blocks 144321
+CYCLE 1
+Heap in use 18270 KiB, reserved 77824 KiB, blocks 145974
+CYCLE 2
+Heap in use 18523 KiB, reserved 77824 KiB, blocks 147669
+CYCLE 3
+Heap in use 18779 KiB, reserved 81920 KiB, blocks 149376
+CYCLE 4
+Heap in use 18951 KiB, reserved 86016 KiB, blocks 150902
+CYCLE 5
+Heap in use 19155 KiB, reserved 86016 KiB, blocks 152680
+CYCLE 6
+Heap in use 19405 KiB, reserved 86016 KiB, blocks 154418
+CYCLE 7
+Heap in use 19569 KiB, reserved 86016 KiB, blocks 156095
+CYCLE 8
+Heap in use 19736 KiB, reserved 86016 KiB, blocks 157646
+CYCLE 9
+Heap in use 19901 KiB, reserved 86016 KiB, blocks 159347
+CYCLE 10
+Heap in use 20059 KiB, reserved 86016 KiB, blocks 160962
+CYCLE 11
+Heap in use 20200 KiB, reserved 86016 KiB, blocks 162700
+CYCLE 12
+Heap in use 20355 KiB, reserved 90112 KiB, blocks 164190
+CYCLE 13
+Heap in use 20530 KiB, reserved 90112 KiB, blocks 165904
+CYCLE 14
+Heap in use 20738 KiB, reserved 90112 KiB, blocks 167776
+CYCLE 15
+Heap in use 20873 KiB, reserved 94208 KiB, blocks 169353
+CYCLE 16
+Heap in use 21033 KiB, reserved 94208 KiB, blocks 171000
+CYCLE 17
+Heap in use 21191 KiB, reserved 94208 KiB, blocks 172652
+CYCLE 18
+Heap in use 21356 KiB, reserved 94208 KiB, blocks 174394
+CYCLE 19
+Heap in use 21495 KiB, reserved 94208 KiB, blocks 176009
+CYCLE 20
+Heap in use 21649 KiB, reserved 94208 KiB, blocks 177592
+CYCLE 21
+Heap in use 21798 KiB, reserved 94208 KiB, blocks 179316
+CYCLE 22
+Heap in use 21938 KiB, reserved 94208 KiB, blocks 180884
+CYCLE 23
+Heap in use 22091 KiB, reserved 94208 KiB, blocks 182524
+CYCLE 24
+Heap in use 22246 KiB, reserved 98304 KiB, blocks 184161
+CYCLE 25
+Heap in use 22403 KiB, reserved 98304 KiB, blocks 185882
+CYCLE 26
+Heap in use 22575 KiB, reserved 98304 KiB, blocks 187529
+CYCLE 27
+Heap in use 22767 KiB, reserved 98304 KiB, blocks 189196
+CYCLE 28
+Heap in use 22933 KiB, reserved 98304 KiB, blocks 190909
+CYCLE 29
+Heap in use 22943 KiB, reserved 98304 KiB, blocks 191777
+CYCLE 30
+external-save n=30 median=324.03 p95=346.72 max=346.93 ms
+find n=30 median=15.11 p95=15.49 max=16.61 ms
+first-patch n=1 median=34.07 p95=34.07 max=34.07 ms
+first-status n=1 median=279.37 p95=279.37 max=279.37 ms
+history n=30 median=138.56 p95=143.61 max=155.34 ms
+scroll n=300 median=2.38 p95=5.38 max=11.08 ms
+tick n=1097 median=0.06 p95=34.14 max=50.82 ms
+tick-cpu n=1097 median=0.06 p95=34.08 max=48.55 ms
+warm-patch n=30 median=20.04 p95=21.38 max=22.21 ms
+warm-status n=30 median=167.81 p95=190.43 max=206.02 ms
+Live tables 0, snapshots 1 in 60 recorded views including current checkout
+Live changes editors 0, storage 10 in 31 observations
+Live description editors 0, storage 9 in 31 observations
+Live history editors 0, storage 6 in 29 observations
+Live inspector editors 0, storage 8 in 29 observations
+
+current-stress
+BENCH_START
+Heap in use 22186 KiB, reserved 81920 KiB, blocks 179975
+CYCLE 0
+Heap in use 23074 KiB, reserved 86016 KiB, blocks 193528
+CYCLE 1
+Heap in use 23352 KiB, reserved 86016 KiB, blocks 195224
+CYCLE 2
+Heap in use 23584 KiB, reserved 86016 KiB, blocks 196849
+CYCLE 3
+Heap in use 23797 KiB, reserved 90112 KiB, blocks 198562
+CYCLE 4
+Heap in use 24019 KiB, reserved 90112 KiB, blocks 200159
+CYCLE 5
+external-save n=5 median=560.75 p95=566.01 max=566.01 ms
+find n=5 median=15.21 p95=16.31 max=16.31 ms
+first-patch n=1 median=33.89 p95=33.89 max=33.89 ms
+first-preview n=1 median=315.01 p95=315.01 max=315.01 ms
+first-status n=1 median=539.06 p95=539.06 max=539.06 ms
+history n=5 median=622.54 p95=641.48 max=641.48 ms
+scroll n=50 median=2.20 p95=3.47 max=5.31 ms
+tick n=342 median=0.03 p95=8.30 max=51.74 ms
+tick-cpu n=342 median=0.03 p95=8.28 max=50.50 ms
+warm-patch n=5 median=20.92 p95=22.21 max=22.21 ms
+warm-preview n=5 median=220.66 p95=252.68 max=252.68 ms
+warm-status n=5 median=399.06 p95=427.75 max=427.75 ms
+Live tables 0, snapshots 1 in 10 recorded views including current checkout
+Live changes editors 0, storage 3 in 6 observations
+Live description editors 0, storage 2 in 6 observations
+Live history editors 0, storage 1 in 4 observations
+Live inspector editors 0, storage 2 in 4 observations

@@ -1,0 +1,78 @@
+BENCH_START
+Heap in use 17132 KiB, reserved 69632 KiB, blocks 134291
+CYCLE 0
+Heap in use 17395 KiB, reserved 77824 KiB, blocks 140617
+CYCLE 1
+Heap in use 17541 KiB, reserved 77824 KiB, blocks 140827
+CYCLE 2
+22       8448     384.0   NSPressGestureRecognizer                          ObjC    AppKit
+3       3840    1280.0   NSScrollView                                      ObjC    AppKit
+2       3072    1536.0   arbor_macos::widgets::KeyTable0.1.0               ObjC    measure_macos
+1       1536    1536.0   arbor_macos::file_sections::SectionScroll0.1.0    ObjC    measure_macos
+Heap in use 17930 KiB, reserved 81920 KiB, blocks 142948
+CYCLE 3
+Heap in use 17982 KiB, reserved 81920 KiB, blocks 143056
+CYCLE 4
+Heap in use 18076 KiB, reserved 81920 KiB, blocks 143318
+CYCLE 5
+Heap in use 18032 KiB, reserved 81920 KiB, blocks 143408
+CYCLE 6
+Heap in use 18058 KiB, reserved 81920 KiB, blocks 143551
+CYCLE 7
+Heap in use 18065 KiB, reserved 81920 KiB, blocks 143709
+CYCLE 8
+Heap in use 18163 KiB, reserved 81920 KiB, blocks 144011
+CYCLE 9
+Heap in use 18180 KiB, reserved 81920 KiB, blocks 144200
+CYCLE 10
+Heap in use 18187 KiB, reserved 81920 KiB, blocks 144396
+CYCLE 11
+Heap in use 18225 KiB, reserved 86016 KiB, blocks 145062
+CYCLE 12
+Heap in use 18203 KiB, reserved 86016 KiB, blocks 145231
+CYCLE 13
+Heap in use 18257 KiB, reserved 86016 KiB, blocks 145533
+CYCLE 14
+Heap in use 18267 KiB, reserved 86016 KiB, blocks 145752
+CYCLE 15
+Heap in use 18085 KiB, reserved 90112 KiB, blocks 144998
+CYCLE 16
+Heap in use 18306 KiB, reserved 90112 KiB, blocks 146239
+CYCLE 17
+Heap in use 18309 KiB, reserved 90112 KiB, blocks 146371
+CYCLE 18
+12       4608     384.0   NSPressGestureRecognizer                          ObjC    AppKit
+1       1536    1536.0   arbor_macos::widgets::KeyTable0.1.0               ObjC    measure_macos
+1       1280    1280.0   NSScrollView                                      ObjC    AppKit
+Heap in use 18157 KiB, reserved 90112 KiB, blocks 145773
+CYCLE 19
+Heap in use 18145 KiB, reserved 90112 KiB, blocks 145742
+CYCLE 20
+Heap in use 14407 KiB, reserved 90112 KiB, blocks 103271
+IDLE 1
+Heap in use 14394 KiB, reserved 90112 KiB, blocks 103247
+IDLE 5
+9       3456     384.0   NSPressGestureRecognizer                          ObjC    AppKit
+1       1536    1536.0   arbor_macos::widgets::KeyTable0.1.0               ObjC    measure_macos
+1       1280    1280.0   NSScrollView                                      ObjC    AppKit
+Arbor: 0 leaks for 0 total leaked bytes.
+Slow Drain(5) wall=112.42 cpu=0.94 ms
+Slow "full callback" wall=112.43 cpu=0.95 ms
+Heap in use 14353 KiB, reserved 90112 KiB, blocks 103194
+IDLE 15
+external-save n=20 median=382.50 p95=1080.65 max=1411.52 ms
+find n=20 median=14.57 p95=16.13 max=16.51 ms
+first-patch n=1 median=38.24 p95=38.24 max=38.24 ms
+first-status n=1 median=327.03 p95=327.03 max=327.03 ms
+history n=20 median=147.81 p95=489.76 max=1126.90 ms
+scroll n=200 median=2.14 p95=3.12 max=6.56 ms
+tick n=989 median=0.04 p95=14.26 max=112.43 ms
+tick-cpu n=989 median=0.04 p95=12.00 max=50.01 ms
+warm-patch n=20 median=25.46 p95=29.10 max=73.41 ms
+warm-status n=20 median=220.06 p95=776.61 max=1660.51 ms
+Completed AppKit wakeups 139
+Live tables 0, snapshots 0 in 41 recorded views
+Live changes editors 0, storage 0 in 21 observations
+Live description editors 0, storage 0 in 21 observations
+Live history editors 0, storage 0 in 20 observations
+Live inspector editors 0, storage 0 in 20 observations

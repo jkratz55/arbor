@@ -1,0 +1,112 @@
+Arbor · TextKit lifetime · 27 December 2026 UTC
+Local diagnostic measurements on disposable repositories, macOS 27.3 arm64.
+Each run preceded clearing retired fields. All included populated descriptions.
+Exact addresses, unrelated roots, process identifiers and paths omitted.
+No user project data was used. These timings include tool overhead.
+
+stores-quiet · history-1
+Address matched in the heap reference and allocation traces.
+Allocation through show_changes, patch_editor, NSTextView initialization and NSAllocateObject.
+Main stack → autorelease pool → strong reference to NSConcreteTextStorage.
+RETIRED round=0 idle=0 views=0 stores=0 older=0 units=0
+RETIRED round=1 idle=0 views=2 stores=2 older=0 units=24
+RETIRED round=2 idle=0 views=2 stores=2 older=0 units=24
+RETIRED round=2 idle=1 views=0 stores=1 older=0 units=0
+RETIRED round=2 idle=5 views=0 stores=1 older=0 units=0
+RETIRED round=2 idle=15 views=0 stores=1 older=0 units=0
+Live tables 0, snapshots 0 in 5 recorded views
+Live changes editors 0, storage 0 in 3 observations
+Live description editors 0, storage 0 in 3 observations
+Retained history sample 1, UTF16 0, managers 1
+Live history editors 0, storage 1 in 2 observations
+Live inspector editors 0, storage 0 in 2 observations
+
+stores-one · inspector-1
+Address matched in the heap reference and allocation traces.
+Allocation through show_changes, Inspector, NSTextView initialization and NSAllocateObject.
+Main stack → autorelease pool → strong reference to NSConcreteTextStorage.
+RETIRED round=0 idle=0 views=0 stores=0 older=0 units=0
+RETIRED round=1 idle=0 views=2 stores=2 older=0 units=24
+RETIRED round=2 idle=0 views=2 stores=2 older=0 units=24
+RETIRED round=2 idle=1 views=0 stores=1 older=0 units=0
+RETIRED round=2 idle=5 views=0 stores=1 older=0 units=0
+Posting one windowless event at 5 seconds
+RETIRED round=2 idle=15 views=0 stores=0 older=0 units=0
+Live tables 0, snapshots 0 in 5 recorded views
+Live changes editors 0, storage 0 in 3 observations
+Live description editors 0, storage 0 in 3 observations
+Live history editors 0, storage 0 in 2 observations
+Live inspector editors 0, storage 0 in 2 observations
+
+stores-pool-1 · temporary callback pool
+RETIRED round=0 idle=0 views=0 stores=0 older=0 units=0
+RETIRED round=1 idle=0 views=2 stores=2 older=0 units=24
+RETIRED round=2 idle=0 views=2 stores=2 older=0 units=24
+RETIRED round=2 idle=1 views=0 stores=0 older=0 units=0
+RETIRED round=2 idle=5 views=0 stores=0 older=0 units=0
+RETIRED round=2 idle=15 views=0 stores=0 older=0 units=0
+Live tables 0, snapshots 0 in 5 recorded views
+Live changes editors 0, storage 0 in 3 observations
+Live description editors 0, storage 0 in 3 observations
+Live history editors 0, storage 0 in 2 observations
+Live inspector editors 0, storage 0 in 2 observations
+
+stores-pool-2 · temporary callback pool
+RETIRED round=0 idle=0 views=0 stores=0 older=0 units=0
+RETIRED round=1 idle=0 views=2 stores=2 older=0 units=24
+RETIRED round=2 idle=0 views=2 stores=2 older=0 units=24
+RETIRED round=2 idle=1 views=0 stores=2 older=0 units=24
+RETIRED round=2 idle=5 views=0 stores=2 older=0 units=24
+RETIRED round=2 idle=15 views=0 stores=2 older=0 units=24
+Live tables 0, snapshots 0 in 5 recorded views
+Live changes editors 0, storage 0 in 3 observations
+Retained description sample 2, UTF16 24, managers 1
+Live description editors 0, storage 1 in 3 observations
+Live history editors 0, storage 0 in 2 observations
+Retained inspector sample 1, UTF16 0, managers 1
+Live inspector editors 0, storage 1 in 2 observations
+
+stores-before-1 · quiet navigation
+RETIRED round=0 idle=0 views=0 stores=0 older=0 units=0
+RETIRED round=1 idle=0 views=2 stores=2 older=0 units=24
+RETIRED round=2 idle=0 views=2 stores=2 older=0 units=24
+RETIRED round=3 idle=0 views=2 stores=2 older=0 units=24
+RETIRED round=4 idle=0 views=2 stores=2 older=0 units=24
+RETIRED round=5 idle=0 views=2 stores=2 older=0 units=24
+RETIRED round=6 idle=0 views=2 stores=2 older=0 units=24
+RETIRED round=7 idle=0 views=2 stores=2 older=0 units=24
+RETIRED round=8 idle=0 views=2 stores=2 older=0 units=24
+RETIRED round=9 idle=0 views=2 stores=2 older=0 units=24
+RETIRED round=10 idle=0 views=2 stores=2 older=0 units=25
+RETIRED round=11 idle=0 views=2 stores=2 older=0 units=25
+RETIRED round=12 idle=0 views=2 stores=2 older=0 units=25
+RETIRED round=13 idle=0 views=2 stores=2 older=0 units=25
+RETIRED round=14 idle=0 views=2 stores=2 older=0 units=25
+RETIRED round=15 idle=0 views=2 stores=2 older=0 units=25
+RETIRED round=16 idle=0 views=2 stores=2 older=0 units=25
+RETIRED round=17 idle=0 views=2 stores=2 older=0 units=25
+RETIRED round=18 idle=0 views=2 stores=2 older=0 units=25
+RETIRED round=19 idle=0 views=2 stores=2 older=0 units=25
+RETIRED round=20 idle=0 views=2 stores=2 older=0 units=25
+RETIRED round=20 idle=1 views=0 stores=0 older=0 units=0
+RETIRED round=20 idle=5 views=0 stores=0 older=0 units=0
+RETIRED round=20 idle=15 views=0 stores=0 older=0 units=0
+Live tables 0, snapshots 0 in 41 recorded views
+Live changes editors 0, storage 0 in 21 observations
+Live description editors 0, storage 0 in 21 observations
+Live history editors 0, storage 0 in 20 observations
+Live inspector editors 0, storage 0 in 20 observations
+
+inspect-views · 12 s in History, then 15 s in Library
+RETIRED round=0 idle=0 views=0 stores=0 older=0 units=0
+RETIRED round=1 idle=0 views=2 stores=2 older=0 units=24
+RETIRED round=2 idle=12 views=0 stores=0 older=0 units=0
+RETIRED round=2 idle=0 views=0 stores=0 older=0 units=0
+RETIRED round=2 idle=1 views=0 stores=0 older=0 units=0
+RETIRED round=2 idle=5 views=0 stores=0 older=0 units=0
+RETIRED round=2 idle=15 views=0 stores=0 older=0 units=0
+Live tables 0, snapshots 0 in 5 recorded views
+Live changes editors 0, storage 0 in 3 observations
+Live description editors 0, storage 0 in 3 observations
+Live history editors 0, storage 0 in 2 observations
+Live inspector editors 0, storage 0 in 2 observations

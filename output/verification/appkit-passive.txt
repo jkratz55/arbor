@@ -1,0 +1,125 @@
+medium
+BENCH_START
+Heap in use 17091 KiB, reserved 61440 KiB, blocks 134908
+CYCLE 0 RSS 94320
+Heap in use 18532 KiB, reserved 65536 KiB, blocks 147027
+CYCLE 1 RSS 134272
+Heap in use 18973 KiB, reserved 65536 KiB, blocks 149858
+CYCLE 2 RSS 135216
+Heap in use 19399 KiB, reserved 65536 KiB, blocks 152733
+CYCLE 3 RSS 135536
+Heap in use 19779 KiB, reserved 65536 KiB, blocks 155387
+CYCLE 4 RSS 135440
+Heap in use 20186 KiB, reserved 69632 KiB, blocks 158256
+CYCLE 5 RSS 135584
+Heap in use 20622 KiB, reserved 69632 KiB, blocks 161263
+CYCLE 6 RSS 136336
+Heap in use 20940 KiB, reserved 69632 KiB, blocks 163978
+CYCLE 7 RSS 136320
+Heap in use 21305 KiB, reserved 69632 KiB, blocks 166969
+CYCLE 8 RSS 136992
+Heap in use 21671 KiB, reserved 69632 KiB, blocks 169860
+CYCLE 9 RSS 137184
+Heap in use 21989 KiB, reserved 73728 KiB, blocks 172549
+CYCLE 10 RSS 137824
+Heap in use 22346 KiB, reserved 73728 KiB, blocks 175334
+CYCLE 11 RSS 137712
+Heap in use 22680 KiB, reserved 73728 KiB, blocks 178211
+CYCLE 12 RSS 138336
+Heap in use 23018 KiB, reserved 73728 KiB, blocks 180937
+CYCLE 13 RSS 138480
+Heap in use 23386 KiB, reserved 73728 KiB, blocks 183659
+CYCLE 14 RSS 139040
+Heap in use 23712 KiB, reserved 73728 KiB, blocks 186363
+CYCLE 15 RSS 139232
+Heap in use 24168 KiB, reserved 73728 KiB, blocks 189146
+CYCLE 16 RSS 139632
+Heap in use 24549 KiB, reserved 73728 KiB, blocks 191928
+CYCLE 17 RSS 140320
+Heap in use 24890 KiB, reserved 77824 KiB, blocks 194716
+CYCLE 18 RSS 140752
+Heap in use 25261 KiB, reserved 77824 KiB, blocks 197425
+CYCLE 19 RSS 141328
+Heap in use 25637 KiB, reserved 77824 KiB, blocks 200411
+CYCLE 20 RSS 141472
+Heap in use 25941 KiB, reserved 77824 KiB, blocks 203015
+CYCLE 21 RSS 141488
+Heap in use 26273 KiB, reserved 77824 KiB, blocks 205765
+CYCLE 22 RSS 142048
+Heap in use 26590 KiB, reserved 77824 KiB, blocks 208626
+CYCLE 23 RSS 142224
+Slow Status wall=67.66 cpu=65.44 ms
+Slow "layout and display" wall=77.31 cpu=76.48 ms
+Slow Open wall=77.95 cpu=77.12 ms
+Slow "full callback" wall=145.84 cpu=142.65 ms
+Slow "switch to history" wall=73.96 cpu=73.69 ms
+Slow Refresh wall=144.31 cpu=143.42 ms
+Slow "full callback" wall=157.51 cpu=156.57 ms
+Heap in use 26880 KiB, reserved 86016 KiB, blocks 211010
+CYCLE 24 RSS 140528
+Slow Status wall=88.78 cpu=86.85 ms
+Slow "layout and display" wall=88.60 cpu=87.90 ms
+Slow Open wall=89.25 cpu=88.55 ms
+Slow "full callback" wall=178.14 cpu=175.49 ms
+Slow "switch to history" wall=97.16 cpu=96.44 ms
+Slow Refresh wall=168.26 cpu=166.88 ms
+Slow "full callback" wall=180.43 cpu=179.04 ms
+Heap in use 27226 KiB, reserved 86016 KiB, blocks 213630
+CYCLE 25 RSS 141344
+Slow Status wall=87.97 cpu=86.72 ms
+Slow "layout and display" wall=96.18 cpu=95.23 ms
+Slow Open wall=96.82 cpu=95.86 ms
+Slow "full callback" wall=184.87 cpu=182.66 ms
+Slow "switch to history" wall=90.21 cpu=89.70 ms
+Slow Refresh wall=158.73 cpu=157.74 ms
+Slow "full callback" wall=171.59 cpu=170.47 ms
+Heap in use 27558 KiB, reserved 86016 KiB, blocks 216437
+CYCLE 26 RSS 141120
+Slow Status wall=83.85 cpu=81.03 ms
+Slow "layout and display" wall=90.84 cpu=90.65 ms
+Slow Open wall=91.50 cpu=91.31 ms
+Slow "full callback" wall=175.41 cpu=172.41 ms
+Slow "switch to history" wall=96.41 cpu=95.58 ms
+Slow Refresh wall=168.31 cpu=166.78 ms
+Slow "full callback" wall=181.02 cpu=179.49 ms
+Heap in use 27924 KiB, reserved 86016 KiB, blocks 219059
+CYCLE 27 RSS 142096
+Slow Status wall=83.39 cpu=81.98 ms
+Slow "layout and display" wall=90.30 cpu=90.06 ms
+Slow Open wall=90.93 cpu=90.69 ms
+Slow "full callback" wall=174.40 cpu=172.74 ms
+Slow "switch to history" wall=92.98 cpu=92.41 ms
+Slow Refresh wall=146.44 cpu=145.73 ms
+Slow "full callback" wall=160.45 cpu=158.97 ms
+Heap in use 28262 KiB, reserved 86016 KiB, blocks 221836
+CYCLE 28 RSS 142640
+Slow Status wall=78.34 cpu=77.11 ms
+Slow "layout and display" wall=93.24 cpu=91.05 ms
+Slow Open wall=93.69 cpu=91.50 ms
+Slow "full callback" wall=172.10 cpu=168.67 ms
+Slow "switch to history" wall=74.31 cpu=73.89 ms
+Slow Refresh wall=129.67 cpu=129.14 ms
+Slow "full callback" wall=138.45 cpu=137.40 ms
+Heap in use 28588 KiB, reserved 86016 KiB, blocks 224510
+CYCLE 29 RSS 142736
+Slow Status wall=84.79 cpu=83.35 ms
+Slow "layout and display" wall=95.29 cpu=95.04 ms
+Slow Open wall=95.95 cpu=95.69 ms
+Slow "full callback" wall=180.83 cpu=179.12 ms
+Slow "switch to history" wall=91.42 cpu=91.11 ms
+Slow Refresh wall=160.51 cpu=159.95 ms
+Slow "full callback" wall=173.51 cpu=172.87 ms
+Heap in use 28918 KiB, reserved 86016 KiB, blocks 227261
+CYCLE 30 RSS 143104
+external-save n=30 median=463.68 p95=825.61 max=838.83 ms
+find n=30 median=15.42 p95=63.56 max=63.86 ms
+first-patch n=1 median=33.86 p95=33.86 max=33.86 ms
+first-status n=1 median=394.83 p95=394.83 max=394.83 ms
+history n=30 median=166.29 p95=308.42 max=316.31 ms
+scroll n=300 median=2.26 p95=10.26 max=12.30 ms
+tick n=1004 median=0.21 p95=35.52 max=184.87 ms
+tick-cpu n=1004 median=0.20 p95=35.29 max=182.66 ms
+warm-patch n=30 median=35.64 p95=104.52 max=117.05 ms
+warm-status n=30 median=283.57 p95=824.60 max=846.82 ms
+Live tables 0, snapshots 1 in 60 recorded views including current checkout
+RSS peak 150736 children peak 45088 count 3
