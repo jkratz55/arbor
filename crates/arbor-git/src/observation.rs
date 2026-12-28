@@ -261,6 +261,8 @@ exec /usr/bin/git "$@"
             let shim = f.git_script(format!(
                 r#"#!/bin/sh
 set -eu
+export GIT_CONFIG_NOSYSTEM=1
+unset XDG_CONFIG_HOME
 for command in "$@"; do
     case "$command" in
         check-attr)
