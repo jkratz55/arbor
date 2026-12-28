@@ -129,6 +129,10 @@ impl Sandbox {
     }
 }
 
+/// Forecasts always use this algorithm. Merges otherwise follow the user's
+/// diff preference, and can then conflict where the forecast was clean.
+pub(super) const ALGORITHM: [&str; 2] = ["-c", "diff.algorithm=histogram"];
+
 /// A stash may also restore a third tree of previously untracked files.
 pub(super) fn check_paths(
     repo: &Arc<Checkout>,

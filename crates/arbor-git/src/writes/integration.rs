@@ -205,6 +205,16 @@ impl Transaction<'_> {
         if starting && s.identity.as_ref().is_some_and(|i| i.signing_enabled()) {
             args.insert(1, "--gpg-sign");
         }
+        if matches!(step, Integration::Merge(_)) {
+            args.insert(1, self.message_cleanup().await?);
+        }
+        if starting {
+            // A pick keeps the source message exactly, which is Git's default.
+            if matches!(step, Integration::Apply(_)) {
+                args.splice(0..0, ["-c", "commit.cleanup=verbatim"]);
+            }
+            args.splice(0..0, forecast::ALGORITHM);
+        }
         let approved_tree = if step == &Integration::Continue
             && matches!(
                 op,

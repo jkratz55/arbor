@@ -201,7 +201,11 @@ impl Runner {
                     cmd.push("--".into());
                 }
                 for affected in c.affected_paths() {
-                    cmd.push(OsStr::from_bytes(affected.bytes()).to_owned());
+                    // Outside the index, Git reads a lone dash as standard input.
+                    cmd.push(match affected.bytes() {
+                        b"-" if no_index => "./-".into(),
+                        path => OsStr::from_bytes(path).to_owned(),
+                    });
                 }
             }
             Comparison::Staged => cmd.extend(args(&["--cached", "--"])),

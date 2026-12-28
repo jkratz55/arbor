@@ -174,6 +174,8 @@ pub struct ActivityLog {
     pub checked: Option<Arc<Snapshot>>,
     pub entries: Vec<Entry>,
     pub reflog: Vec<(Oid, String)>,
+    /// Git could not list it. An empty list alone means there are no entries.
+    pub reflog_missing: bool,
     pub siblings: bool,
     pub undo_parent: Option<Oid>,
 }
@@ -557,7 +559,11 @@ pub trait Journal {
     /// Owned, nonblocking inter-process lease held through reconciliation.
     fn begin(&self, plan: &Plan) -> Result<(i64, Lease)>;
     fn phase(&self, id: i64, phase: &str, after: Option<&Oid>, done: bool) -> Result<()>;
-    fn record_ref(&self, id: i64, name: &str, oid: &Oid) -> Result<()>;
+    fn record_ref(&self, id: i64, name: &str, oid: &Oid) -> Result<()> {
+        self.record_refs(id, &[(name.to_owned(), oid.clone())])
+    }
+    /// All or none of them.
+    fn record_refs(&self, id: i64, refs: &[(String, Oid)]) -> Result<()>;
     fn protect(&self, repo: &arbor_domain::Checkout, backup: Backup<'_>) -> Result<ProtectedFile>;
     fn verify_backups(
         &self,

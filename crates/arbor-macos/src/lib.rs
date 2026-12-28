@@ -138,6 +138,8 @@ struct DelegateState {
     next: Cell<u64>,
     probe: bool,
     initial: RefCell<Vec<PathBuf>>,
+    /// Folders opened from Finder while an alert held the windows.
+    waiting: RefCell<Vec<PathBuf>>,
     probe_windows: RefCell<Vec<objc2::rc::Weak<NSWindow>>>,
 }
 
@@ -296,13 +298,10 @@ define_class!(
                     self.new_window(Some(path));
                 }
                 if stage==Some(150){
-                    let other={
-                        let windows=self.ivars().ui.borrow();
-                        if windows.len()!=2||windows[1].checkout.is_some(){eprintln!("Invalid duplicate window count {}",windows.len());std::process::exit(9)}
-                        windows[1].window.clone()
-                    };
-                    other.performClose(None);
-                    if self.ivars().ui.borrow().len()!=1{std::process::exit(10)}
+                    // Opening the same checkout again shows this window and
+                    // leaves no empty one behind.
+                    let count=self.ivars().ui.borrow().len();
+                    if count!=1||self.ivars().next.get()<3{eprintln!("Invalid duplicate window count {count}");std::process::exit(9)}
                     eprintln!("G3 window routing and close OK");
                 }
                 let button=self.ivars().ui.try_borrow().ok().and_then(|ui|ui.first().and_then(|w|{
@@ -516,6 +515,9 @@ impl Delegate {
     fn pump(&self, ready_only: bool) {
         let mut requested = vec![];
         let mut close = Vec::new();
+        if self.ivars().ui.try_borrow_mut().is_ok() {
+            requested = self.ivars().waiting.take();
+        }
         if let Ok(mut windows) = self.ivars().ui.try_borrow_mut() {
             let mut open = Vec::new();
             for w in windows.iter() {
@@ -535,7 +537,7 @@ impl Delegate {
                 #[cfg(feature = "ui-bench")]
                 let start = measure::Task::start();
                 w.tick();
-                if w.resume_leave() {
+                if w.resume_leave() || std::mem::take(&mut w.duplicate) {
                     close.push(w.window.clone());
                 }
                 w.finish_navigation();
@@ -730,6 +732,13 @@ impl Delegate {
         assert_eq!(windows(), 1);
         assert!(self.applicationShouldHandleReopen_hasVisibleWindows(&app, true));
         assert_eq!(windows(), 1);
+        // An alert holds the windows. A folder opened meanwhile must wait.
+        let held = self.ivars().ui.borrow_mut();
+        self.new_window(Some(PathBuf::from("/")));
+        drop(held);
+        assert_eq!((windows(), self.ivars().waiting.borrow().len()), (1, 1));
+        self.pump(false);
+        assert_eq!((windows(), self.ivars().waiting.borrow().len()), (2, 0));
         eprintln!(
             "Verified menu validation, closing all windows, New Window, Command-T, tab membership and the Dock reopen callback."
         );
@@ -741,6 +750,12 @@ impl Delegate {
     fn open_window(&self, initial: Option<PathBuf>, restoring: bool) {
         let state = self.ivars();
         let Ok(mut windows) = state.ui.try_borrow_mut() else {
+            if let Some(path) = initial {
+                let mut queue = state.waiting.borrow_mut();
+                if queue.len() < 8 && !queue.contains(&path) {
+                    queue.push(path)
+                }
+            }
             return;
         };
         let id = state.next.get();
@@ -788,6 +803,7 @@ impl Delegate {
             if restoring {
                 ui.restoring = Some(path.clone())
             }
+            ui.opened_for = true;
             ui.session.request(Query::Inspect(path));
         }
         windows.push(ui)
@@ -1091,6 +1107,7 @@ pub fn run(
         next: Cell::new(1),
         probe,
         initial: RefCell::new(initial.into_iter().collect()),
+        waiting: RefCell::new(Vec::new()),
         probe_windows: RefCell::new(vec![]),
     });
     // SAFETY: NSObject's designated initializer. Keep the delegate alive across app.run().
@@ -1137,6 +1154,9 @@ struct Window {
     panel: Option<Panel>,
     siblings: Vec<(PathBuf, Retained<NSWindow>)>,
     open_new: Option<PathBuf>,
+    /// Opened for a checkout that another window already shows.
+    opened_for: bool,
+    duplicate: bool,
     work: Workspace,
     window: Retained<NSWindow>,
     session: Session,
@@ -1203,6 +1223,8 @@ impl Window {
             panel: None,
             siblings: vec![],
             open_new: None,
+            opened_for: false,
+            duplicate: false,
             work: Workspace::default(),
             window,
             session,
@@ -2246,6 +2268,7 @@ impl Window {
             Answer::Inspected(_) => unreachable!("unleased checkout"),
             Answer::Unversioned(requested, folder) => self.offer_creation(requested, folder),
             Answer::Opening(repo, trusted, lease, selected) => {
+                let opened_for = std::mem::take(&mut self.opened_for);
                 let explicit = self.restoring.is_none();
                 let relocated = self.relocating.take();
                 if let Some(path) = self.restoring.take()
@@ -2279,6 +2302,8 @@ impl Window {
                     .iter()
                     .find(|(root, w)| *root == repo.root.canonical && w != &self.window)
                 {
+                    // Leave no empty window behind the one that has it.
+                    self.duplicate = opened_for && self.checkout.is_none();
                     other.makeKeyAndOrderFront(None);
                     self.status
                         .setStringValue(ns_string!("Already open in another window"));
@@ -2698,7 +2723,7 @@ impl Window {
                         continue;
                     }
                     if slot == arbor_app::Slot::Draft && self.work.drafts.fail() {
-                        self.draft_problem();
+                        self.draft_failed();
                         self.dispatch_draft();
                         continue;
                     }

@@ -627,7 +627,11 @@ impl Service {
             let policy = policy.clone();
             let revision = revision.clone();
             handle.spawn(async move {
-                    let result = async {
+                    let stop=cancel.clone();
+                    // A panic must still produce an answer. Without one the
+                    // window waits forever and can neither close nor quit.
+                    let task=tokio::spawn(async move {
+                        let cancel=stop;
                         let _read=policy.admit(&query,&cancel).await?;
                         if let Query::FilterFiles(paths, query) = query {
                             let stop=cancel.clone();
@@ -877,8 +881,10 @@ impl Service {
                             }).await?;
                         }
                         Ok(answer)
-                    }
-                    .await;
+                    });
+                    let result=task.await.unwrap_or_else(|_|Err(anyhow::anyhow!(
+                        "Arbor hit an internal error and stopped this task. Check Activity before you repeat a change."
+                    )));
                     if !cancel.canceled() || matches!(key.slot, Slot::Setup | Slot::Write) {
                         tx.send(Event { key, result, elapsed:start.elapsed() }).await;
                     }

@@ -101,6 +101,18 @@ impl Window {
         false
     }
 
+    /// Ask once. Later attempts in the background only leave a note, unless
+    /// the user is waiting to leave.
+    pub(super) fn draft_failed(&mut self) {
+        if self.work.drafts.quiet() && self.work.leave.is_none() {
+            self.status.setStringValue(ns_string!(
+                "Draft still unsaved. Arbor will try again as you type."
+            ));
+        } else {
+            self.draft_problem();
+        }
+    }
+
     pub(super) fn draft_problem(&mut self) {
         self.work.leave = None;
         let Some(save) = self.work.drafts.failed() else {
@@ -167,7 +179,7 @@ impl Window {
                     .setStringValue(ns_string!("Discarded unsaved draft changes."));
             }
             _ => self.status.setStringValue(ns_string!(
-                "Draft unsaved. Try leaving again to retry or copy the message."
+                "Draft unsaved. Arbor will try again as you type."
             )),
         }
     }

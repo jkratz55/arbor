@@ -655,8 +655,8 @@ impl Window {
                 "Keep a copy of the checkout and its Git metadata. Rebuilding the index from HEAD can lose staged-only changes.",
                 &format!(
                     "Checkout\n{}\n\nExpected index\n{}\n\nCurrent HEAD\n{}",
-                    s.repo.root.canonical.display(),
-                    s.repo.git_dir.canonical.join("index").display(),
+                    shown_path(&s.repo.root.canonical),
+                    shown_path(&s.repo.git_dir.canonical.join("index")),
                     id(s.status.head.as_ref().and_then(Head::oid))
                 ),
                 None,
@@ -680,7 +680,7 @@ impl Window {
         };
         let mut report = format!(
             "Checkout\n{}\n\nCurrent HEAD\n{}",
-            s.repo.root.canonical.display(),
+            shown_path(&s.repo.root.canonical),
             id(s.status.head.as_ref().and_then(Head::oid))
         );
         if let Some((i, n)) = s.sequence_step {

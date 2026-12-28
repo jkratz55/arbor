@@ -1,7 +1,7 @@
 //! Materialize only at the public path so gitdir includes, filters and
 //! checkout hooks see the approved repository. Never force a checkout.
 use super::*;
-use arbor_domain::Oid;
+use arbor_domain::{Oid, RepoPath};
 use rustix::fs::{self as unix, AtFlags};
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 
@@ -160,6 +160,15 @@ impl Runner {
         {
             bail!("Check the configured file filter and its installation.");
         }
+        if out.code != Some(0)
+            && let Ok(Some((first, second))) = writer.same_name(repo, root, cancel).await
+        {
+            bail!(
+                "This disk treats {} and {} as the same name, so it cannot hold both files. Clone to a case-sensitive volume.",
+                first.display(),
+                second.display()
+            );
+        }
         out.success().context(
             "Git could not write all files. Inspect existing files and configured filters.",
         )?;
@@ -218,6 +227,49 @@ impl Runner {
             self.compare_clone_index(root, oid, cancel).await?;
         }
         Ok(())
+    }
+
+    /// Two tracked paths, or a path and a parent folder, which are one entry
+    /// on this volume.
+    async fn same_name(
+        &self,
+        repo: &Checkout,
+        root: &fs::File,
+        cancel: &Cancellation,
+    ) -> Result<Option<(RepoPath, RepoPath)>> {
+        let mut names = Vec::new();
+        self.setup_listing(root, cancel, &mut |bytes: &[u8]| {
+            names.extend_from_slice(bytes);
+            Ok(())
+        })
+        .await?;
+        let paths = || names.split(|b| *b == 0).filter(|name| !name.is_empty());
+        let mut key = Vec::new();
+        let mut seen = std::collections::HashMap::new();
+        let mut pairs = Vec::new();
+        for path in paths() {
+            crate::aliases::fold(path, &mut key);
+            if let Some(first) = seen.insert(key.clone(), path) {
+                pairs.push((first, path));
+            }
+        }
+        for path in paths() {
+            for (end, _) in path.iter().enumerate().filter(|(_, b)| **b == b'/') {
+                crate::aliases::fold(&path[..end], &mut key);
+                if let Some(first) = seen.get(&key) {
+                    pairs.push((first, &path[..end]));
+                }
+            }
+        }
+        for (first, second) in pairs.into_iter().take(1024) {
+            if let (Some(first), Some(second)) = (RepoPath::new(first), RepoPath::new(second))
+                && let Some(id) = crate::writes::entry_identity(repo, &first)?
+                && crate::writes::entry_identity(repo, &second)? == Some(id)
+            {
+                return Ok(Some((first, second)));
+            }
+        }
+        Ok(None)
     }
 
     async fn compare_clone_index(

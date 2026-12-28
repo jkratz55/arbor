@@ -36,6 +36,17 @@ pub(super) fn install(command: &mut Command, leases: &[Arc<Lease>]) -> std::io::
     Ok(())
 }
 
+/// Lead a new session, and so a new process group. Without a terminal, a hook
+/// fails at once instead of waiting for input nobody can see.
+pub(super) fn own_session(command: &mut Command) {
+    // SAFETY: runs only in the forked child. setsid is async-signal-safe and
+    // mapping errno needs no allocation or synchronization.
+    #[expect(unsafe_code, reason = "Only change the child’s session")]
+    unsafe {
+        command.pre_exec(|| rustix::process::setsid().map(drop).map_err(Into::into));
+    }
+}
+
 /// A launcher such as nohup leaves SIGINT ignored, and exec preserves that. A
 /// hook could then neither see nor trap the first request to stop a write.
 pub(super) fn accept_interrupt(command: &mut Command) {

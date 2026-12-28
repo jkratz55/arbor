@@ -154,13 +154,7 @@ impl Window {
         fill(&v, &NSColor::windowBackgroundColor());
         let size = v.bounds().size;
         let (w, h) = (size.width, size.height);
-        let name = s
-            .repo
-            .root
-            .canonical
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy();
+        let name = folder_name(&s.repo);
         let branch = s
             .status
             .head
@@ -1493,13 +1487,7 @@ impl Window {
                 };
                 b.setTitle(&ns(&label));
                 b.setEnabled(match i {
-                    0 => {
-                        self.snapshot
-                            .as_ref()
-                            .is_some_and(|s| s.features.stage_limit(c, false).is_none())
-                            && p.disk.is_some()
-                            && !self.session.pending(Slot::Write)
-                    }
+                    0 => p.disk.is_some() && self.allowed(FILE),
                     1 => self.allowed(HUNK),
                     _ => selected_count > 0 && self.allowed(LINES),
                 });

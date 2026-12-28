@@ -96,8 +96,7 @@ impl Window {
         let name = self
             .checkout
             .as_ref()
-            .and_then(|repo| repo.root.canonical.file_name())
-            .map(|s| s.to_string_lossy())
+            .map(|repo| folder_name(repo))
             .unwrap_or_default();
         self.window
             .setTitle(&ns(&format!("{name} — Incomplete status")));

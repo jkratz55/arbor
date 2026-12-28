@@ -205,6 +205,16 @@ pub fn patch_editor(
     )
 }
 
+/// Names on disk can hold characters that hide or reorder the text around them.
+pub(super) fn folder_name(repo: &arbor_domain::Checkout) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let name = repo.root.canonical.file_name().unwrap_or_default();
+    arbor_domain::display_bytes(name.as_bytes())
+}
+pub(super) fn shown_path(path: &std::path::Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    arbor_domain::display_bytes(path.as_os_str().as_bytes())
+}
 pub(super) fn mount_editor(
     parent: &NSView,
     frame: NSRect,
@@ -230,6 +240,8 @@ pub(super) fn mount_editor(
     text.setRichText(false);
     text.setAutomaticQuoteSubstitutionEnabled(false);
     text.setAutomaticDashSubstitutionEnabled(false);
+    // Pasting a word must not add or remove spaces around it in code.
+    text.setSmartInsertDeleteEnabled(false);
     text.setTextContainerInset(NSSize::new(12., 10.));
     text.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(
         code_size(),

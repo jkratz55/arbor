@@ -1297,3 +1297,72 @@ fn recorded_clone_publishes_the_requested_root_before_trust() {
     assert_eq!(parent.read_dir().unwrap().count(), 1);
     assert!(db().setup_notices().unwrap().is_empty());
 }
+
+/// Behaves like Git until asked to write.
+struct Broken(Runner);
+impl arbor_app::GitRead for Broken {
+    async fn recorded_setup(
+        &self,
+        review: arbor_app::SetupReview,
+        branch: String,
+        cancel: arbor_app::Cancellation,
+        store: Arc<dyn Store>,
+    ) -> anyhow::Result<arbor_domain::Checkout> {
+        self.0.recorded_setup(review, branch, cancel, store).await
+    }
+    fn verify_checkout(&self, repo: &arbor_domain::Checkout) -> anyhow::Result<()> {
+        self.0.verify_checkout(repo)
+    }
+    fn restore_preview(
+        &self,
+        s: &Snapshot,
+        record: &arbor_app::operations::Archive,
+    ) -> Option<(u32, Vec<u8>)> {
+        self.0.restore_preview(s, record)
+    }
+    async fn removal_issue(
+        &self,
+        s: &Snapshot,
+        cancel: &arbor_app::Cancellation,
+    ) -> Option<&'static str> {
+        self.0.removal_issue(s, cancel).await
+    }
+    async fn recovery_refs(
+        &self,
+        repo: &arbor_domain::Checkout,
+        cancel: &arbor_app::Cancellation,
+    ) -> anyhow::Result<arbor_app::operations::RecoveryRefs> {
+        self.0.recovery_refs(repo, cancel).await
+    }
+    async fn read(&self, query: Query, cancel: arbor_app::Cancellation) -> anyhow::Result<Answer> {
+        self.0.read(query, cancel).await
+    }
+}
+impl arbor_app::operations::GitWrite for Broken {
+    async fn execute(
+        &self,
+        _: Plan,
+        _: Arc<dyn Store>,
+    ) -> anyhow::Result<arbor_app::operations::Receipt> {
+        panic!("Expected by this test")
+    }
+}
+
+#[test]
+fn a_crashed_write_still_answers_and_frees_the_window() {
+    let f = Fixture::mixed("sha1");
+    let repo = Arc::new(inspect(&f.root).unwrap());
+    let git = Broken(Runner::isolated(f.home()).unwrap());
+    let store = Database::open(&f.home().join("store")).unwrap();
+    let service = Service::new(git, store).unwrap();
+    let mut session = service.session(1);
+    let s = status(&mut session, &repo);
+    let message = "Never lands".to_owned();
+    let plan = Plan::new(s, Action::CommitIndex { message });
+    session.request(Query::Write(plan));
+    let error = event(&mut session, Slot::Write).unwrap_err();
+    assert!(error.to_string().contains("internal error"), "{error}");
+    assert!(!session.pending(Slot::Write));
+    // The repository is not left locked for the next request.
+    status(&mut session, &repo);
+}

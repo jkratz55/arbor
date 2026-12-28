@@ -13,6 +13,22 @@ pub(super) struct Names {
     count: usize,
 }
 
+/// Equal for names which a case-insensitive macOS volume cannot tell apart.
+pub(super) fn fold(path: &[u8], key: &mut Vec<u8>) {
+    key.clear();
+    if path.is_ascii() {
+        key.extend_from_slice(path);
+        key.make_ascii_lowercase();
+        return;
+    }
+    for chunk in path.utf8_chunks() {
+        for c in chunk.valid().nfd().flat_map(char::to_lowercase) {
+            key.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+        key.extend_from_slice(chunk.invalid());
+    }
+}
+
 impl Names {
     pub(super) fn new(status: &Status) -> Result<Self> {
         let mut names = Self::default();
@@ -27,19 +43,7 @@ impl Names {
         if !changed && self.changed.is_empty() {
             return Ok(());
         }
-        self.key.clear();
-        if path.is_ascii() {
-            self.key.extend_from_slice(path);
-            self.key.make_ascii_lowercase();
-        } else {
-            for chunk in path.utf8_chunks() {
-                for c in chunk.valid().nfd().flat_map(char::to_lowercase) {
-                    self.key
-                        .extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
-                }
-                self.key.extend_from_slice(chunk.invalid());
-            }
-        }
+        fold(path, &mut self.key);
         if let Some(first) = self.changed.get(&self.key) {
             if first.bytes() != path {
                 let group = self.candidates.entry(self.key.clone()).or_default();

@@ -567,13 +567,7 @@ impl Window {
             }
         }
         self.start_panel();
-        let name = s
-            .repo
-            .root
-            .canonical
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy();
+        let name = folder_name(&s.repo);
         let scope = if log.siblings {
             "All worktrees"
         } else {
@@ -587,9 +581,12 @@ impl Window {
             "operations"
         };
         let entry = if entries == 1 { "entry" } else { "entries" };
-        let summary = format!(
-            "{scope}    /    {operations} Arbor {op}    /    {entries} HEAD reflog {entry} in this checkout"
-        );
+        let reflog = if log.reflog_missing {
+            "HEAD reflog unavailable. Refresh to try again".to_owned()
+        } else {
+            format!("{entries} HEAD reflog {entry} in this checkout")
+        };
+        let summary = format!("{scope}    /    {operations} Arbor {op}    /    {reflog}");
         let mut p = Panel::mount(
             &self.canvas(),
             Mode::Journal(log, refs),

@@ -67,7 +67,7 @@ pub fn display_bytes(bytes: &[u8]) -> String {
     for chunk in bytes.utf8_chunks() {
         for ch in chunk.valid().chars() {
             if ch.is_control()
-                || matches!(ch,'\\'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{200b}'..='\u{200f}')
+                || matches!(ch,'\\'|'\u{ad}'|'\u{61c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{3164}'|'\u{feff}'|'\u{ffa0}')
             {
                 text.extend(ch.escape_default());
             } else {

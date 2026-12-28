@@ -739,15 +739,19 @@ impl Runner {
                 let repo = &s.repo;
                 verify(repo)?;
                 let mut items = Vec::new();
-                if let Ok(data) = self
-                    .read(
-                        &repo.root.canonical,
-                        &["reflog", "show", "--format=%H%x00%gs", "-n", "100", "HEAD"],
-                        &cancel,
-                    )
-                    .await
-                {
-                    for row in data.split(|b| *b == b'\n') {
+                let mut reflog_missing = false;
+                // Before the first commit there is no HEAD to look up.
+                if s.status.head.as_ref().and_then(|h| h.oid()).is_some() {
+                    let data = self
+                        .read(
+                            &repo.root.canonical,
+                            &["reflog", "show", "--format=%H%x00%gs", "-n", "100", "HEAD"],
+                            &cancel,
+                        )
+                        .await;
+                    ensure!(!cancel.canceled(), "Canceled");
+                    reflog_missing = data.is_err();
+                    for row in data.unwrap_or_default().split(|b| *b == b'\n') {
                         if let Some((oid, subject)) =
                             row.splitn(2, |b| *b == 0).collect::<Vec<_>>().split_first()
                             && let Some(oid) = arbor_domain::Oid::parse(oid)
@@ -814,6 +818,7 @@ impl Runner {
                     checked,
                     entries: vec![],
                     reflog: items,
+                    reflog_missing,
                     siblings,
                     undo_parent,
                 }))

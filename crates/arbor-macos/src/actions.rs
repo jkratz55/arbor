@@ -40,11 +40,24 @@ pub(super) fn prompt_panel(
     (panel, field)
 }
 pub fn choose(title: &str, description: &str, options: &[String], verb: &str) -> Option<usize> {
+    choose_from(title, description, options, verb, 0)
+}
+/// Start on the option that is in effect now.
+pub fn choose_from(
+    title: &str,
+    description: &str,
+    options: &[String],
+    verb: &str,
+    current: usize,
+) -> Option<usize> {
     if options.is_empty() {
         ask(title, "No items available.", &["OK"]);
         return None;
     }
     let (panel, field) = choice_panel(title, description, options, verb);
+    if current < options.len() {
+        field.selectItemAtIndex(current as isize);
+    }
     (panel.runModal() == 1001).then(|| field.indexOfSelectedItem() as usize)
 }
 pub(super) fn choice_panel(
@@ -165,6 +178,8 @@ impl Window {
             .is_some_and(|at| flush || at.elapsed().as_millis() >= 300)
         {
             d.dirty_since = None;
+            // One failure must not end autosave until the window closes.
+            self.work.drafts.resume(std::time::Duration::from_secs(30));
             self.work.drafts.edit(arbor_app::drafts::Save {
                 branch: d.branch.clone(),
                 base: d.base.clone(),
@@ -384,6 +399,14 @@ impl Window {
             ));
             return;
         }
+        // Buttons and Space also arrive here. Refuse before asking, not after.
+        if tag == FILE
+            && s.operation != arbor_domain::Operation::Idle
+            && let Some(reason) = self.command_issue(FILE)
+        {
+            self.status.setStringValue(&ns(reason));
+            return;
+        }
         match tag {
             FILE if self.work.review => {
                 if let Some(table) = &self.files
@@ -576,7 +599,10 @@ impl Window {
                 let checkout = tag == TRACK;
                 let choices = branches
                     .iter()
-                    .map(|(name, id)| format!("{name}   ·   {}", id.short()))
+                    .map(|(name, id)| {
+                        let name = arbor_domain::display_bytes(name.as_bytes());
+                        format!("{name}   ·   {}", id.short())
+                    })
                     .collect::<Vec<_>>();
                 let Some(i) = choose(
                     if checkout {
@@ -593,11 +619,12 @@ impl Window {
                 let Some((upstream, tip)) = branches.get(i) else {
                     return;
                 };
+                let shown = arbor_domain::display_bytes(upstream.as_bytes());
                 let local = if checkout {
                     let Some(name) = prompt(
                         "Create tracking branch",
                         &format!(
-                            "Switch to a new local branch tracking {upstream} at {}. This updates the files on disk.",
+                            "Switch to a new local branch tracking {shown} at {}. This updates the files on disk.",
                             tip.short()
                         ),
                         "Local branch name",
@@ -616,7 +643,8 @@ impl Window {
                     if ask(
                         "Set upstream?",
                         &format!(
-                            "Configure {local} to track {upstream}. No commits or files will change."
+                            "Configure {} to track {shown}. No commits or files will change.",
+                            arbor_domain::display_bytes(local.as_bytes())
                         ),
                         &["Cancel", "Set Upstream"],
                     ) != 1
@@ -650,7 +678,10 @@ impl Window {
                     "The working tree must be clean. This updates files on disk.",
                     &branches
                         .iter()
-                        .map(|(b, id)| format!("{b}   ·   {}", id.short()))
+                        .map(|(b, id)| {
+                            let name = arbor_domain::display_bytes(b.as_bytes());
+                            format!("{name}   ·   {}", id.short())
+                        })
                         .collect::<Vec<_>>(),
                     "Switch",
                 ) && let Some((branch, tip)) = branches.get(i)

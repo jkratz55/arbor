@@ -125,7 +125,9 @@ impl Window {
                         .to_owned()
                     })
                     .collect::<Vec<_>>();
-                let Some(v) = choose(&step.subject, step.id.full(), &names, "Apply") else {
+                let current = verbs.iter().position(|v| *v == step.verb).unwrap_or(0);
+                let Some(v) = choose_from(&step.subject, step.id.full(), &names, "Apply", current)
+                else {
                     return;
                 };
                 let verb = verbs[v];

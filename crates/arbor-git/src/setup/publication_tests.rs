@@ -101,6 +101,49 @@ exec /usr/bin/git upload-pack "$@"
     }
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn clone_names_the_files_a_case_insensitive_disk_cannot_hold() {
+    let f = Fixture::new("sha1");
+    let probe = f.home().join("Probe");
+    fs::write(&probe, "").unwrap();
+    if !f.home().join("probe").exists() {
+        return;
+    }
+    f.write("README", "text\n");
+    f.git(&["add", "-A"]);
+    let id = String::from_utf8(f.git(&["rev-parse", ":README"])).unwrap();
+    for (first, second, expected) in [
+        ("docs/LOWER", "docs/lower", "docs/LOWER and docs/lower"),
+        ("item", "Item/file", "item and Item"),
+    ] {
+        f.git(&["read-tree", "--empty"]);
+        for path in [first, second] {
+            let entry = format!("100644,{},{path}", id.trim());
+            f.git(&["update-index", "--add", "--cacheinfo", &entry]);
+        }
+        let tree = String::from_utf8(f.git(&["write-tree"])).unwrap();
+        let tip = f.git(&["commit-tree", tree.trim(), "-m", "Same names"]);
+        let tip = String::from_utf8(tip).unwrap();
+        f.git(&["update-ref", "refs/heads/main", tip.trim()]);
+        let dest = f.home().join(format!("Clone-{first}").replace('/', "-"));
+        let git = Runner::isolated(f.home()).unwrap();
+        let error = git
+            .setup(
+                &dest,
+                f.root.to_str(),
+                "main",
+                false,
+                &Cancellation::default(),
+            )
+            .await
+            .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains(expected), "{error}");
+        assert!(error.contains("case-sensitive volume"), "{error}");
+    }
+}
+
 #[tokio::test]
 async fn reftable_setup_verifies_the_symbolic_branch_for_create_and_clone() {
     for format in ["sha1", "sha256"] {

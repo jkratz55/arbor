@@ -31,6 +31,9 @@ pub struct Drafts {
     active: Option<Save>,
     read: Option<Vec<u8>>,
     blocked: bool,
+    failed_at: Option<std::time::Instant>,
+    /// Retrying without having been asked to.
+    quiet: bool,
 }
 
 #[derive(Debug)]
@@ -96,7 +99,20 @@ impl Drafts {
             .unwrap_or(item);
         self.queued.push_front(next);
         self.blocked = true;
+        self.failed_at = Some(std::time::Instant::now());
         true
+    }
+    /// Autosave again some time after a failure. Another branch goes first, so
+    /// one draft that cannot be saved does not hold back the rest.
+    pub fn resume(&mut self, after: std::time::Duration) {
+        if self.blocked && self.failed_at.is_some_and(|at| at.elapsed() >= after) {
+            self.blocked = false;
+            self.quiet = true;
+            self.queued.rotate_left(1);
+        }
+    }
+    pub fn quiet(&self) -> bool {
+        self.quiet
     }
     /// A zero revision and empty result is the store's explicit privacy opt-out.
     /// A different stored revision must never replace unacknowledged editor text.
@@ -109,10 +125,14 @@ impl Drafts {
             return false;
         }
         self.active = None;
+        if self.queued.is_empty() {
+            self.quiet = false;
+        }
         true
     }
     pub fn retry(&mut self) {
         self.blocked = false;
+        self.quiet = false;
     }
     pub fn discard_failed(&mut self) -> Option<Save> {
         self.failed()?;
@@ -171,6 +191,30 @@ mod tests {
         assert!(matches!(d.begin(),Some(Request::Save(v)) if v.branch==b"b"));
         assert!(d.acknowledge(&edit(b'b', 2)));
         assert!(!d.unsaved());
+    }
+
+    #[test]
+    fn autosave_resumes_later_and_one_bad_draft_does_not_block_the_others() {
+        use std::time::Duration;
+        let mut d = Drafts::default();
+        d.edit(edit(b'a', 1));
+        d.begin().unwrap();
+        d.fail();
+        assert!(!d.quiet());
+        d.edit(edit(b'b', 2));
+        d.resume(Duration::from_secs(30));
+        assert!(d.begin().is_none());
+        d.resume(Duration::ZERO);
+        assert!(matches!(d.begin(),Some(Request::Save(v)) if v.branch==b"b"));
+        assert!(d.acknowledge(&edit(b'b', 2)));
+        assert!(matches!(d.begin(),Some(Request::Save(v)) if v.branch==b"a"));
+        d.fail();
+        assert!(d.quiet() && d.unsaved());
+        assert!(d.failed() == Some(&edit(b'a', 1)));
+        d.retry();
+        assert!(!d.quiet());
+        d.begin().unwrap();
+        assert!(d.acknowledge(&edit(b'a', 1)) && !d.unsaved());
     }
 
     #[test]

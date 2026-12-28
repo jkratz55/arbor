@@ -213,19 +213,21 @@ impl Transaction<'_> {
             .await
     }
     pub(super) async fn protect_ref(&mut self, protection: String, tip: &Oid) -> Result<()> {
-        self.run(
-            &[
-                "update-ref",
-                "--no-deref",
-                &protection,
-                tip.full(),
-                &"0".repeat(tip.full().len()),
-            ],
-            &[],
-        )
-        .await?;
-        self.store.record_ref(self.id, &protection, tip)?;
-        self.protected_refs.push((protection, tip.clone()));
+        self.protect_refs(vec![(protection, tip.clone())]).await
+    }
+    /// Create every ref in one step. Fails without any if one already exists.
+    pub(super) async fn protect_refs(&mut self, refs: Vec<(String, Oid)>) -> Result<()> {
+        if refs.is_empty() {
+            return Ok(());
+        }
+        let mut input = Vec::new();
+        for (name, tip) in &refs {
+            input.extend_from_slice(format!("create {name}\0{}\0", tip.full()).as_bytes());
+        }
+        self.run(&["update-ref", "--no-deref", "-z", "--stdin"], &input)
+            .await?;
+        self.store.record_refs(self.id, &refs)?;
+        self.protected_refs.extend(refs);
         Ok(())
     }
     pub(super) async fn tree_action(&mut self, op: &TreeAction) -> Result<String> {
@@ -269,7 +271,7 @@ impl Transaction<'_> {
                     "Choose the complete commit ID. Tags and abbreviated IDs cannot be used."
                 );
                 self.git.check_blobs(s, None, id, &self.token).await?;
-                if matches!(op, TreeAction::Attach(..)) {
+                let ran = if matches!(op, TreeAction::Attach(..)) {
                     ensure!(
                         s.refs
                             .iter()
@@ -288,7 +290,7 @@ impl Transaction<'_> {
                         path.as_ref(),
                         name.as_ref(),
                     ];
-                    self.run(&args, &[]).await?;
+                    self.run(&args, &[]).await
                 } else {
                     ensure!(
                         !s.refs.iter().any(|r| r.name == branch.as_bytes()),
@@ -306,9 +308,17 @@ impl Transaction<'_> {
                         path.as_ref(),
                         id.full().as_ref(),
                     ];
-                    self.run(&args, &[]).await?;
-                }
-                let new = inspect(path)?;
+                    self.run(&args, &[]).await
+                };
+                // A failing post-checkout hook also makes Git report failure.
+                let failed = ran.is_err();
+                let new = match inspect(path) {
+                    Ok(new) if !failed || self.clean_checkout(&new).await => new,
+                    result => {
+                        ran?;
+                        result?
+                    }
+                };
                 ensure!(
                     new.common == repo.common
                         && new.git_dir != repo.git_dir
@@ -322,7 +332,10 @@ impl Transaction<'_> {
                                 && t.head.as_ref() == Some(id)),
                     "Cannot verify new worktree."
                 );
-                Ok(format!("Added worktree for {name}"))
+                Ok(format!(
+                    "Added worktree for {name}{}",
+                    if failed { HOOK_FAILED } else { "" }
+                ))
             }
             TreeAction::Lock(item, lock) => {
                 ensure!(
@@ -719,7 +732,8 @@ impl Transaction<'_> {
                 );
                 super::stash_apply::check_destinations(repo, review, &self.token)?;
                 self.mark_running()?;
-                let mut args = vec!["stash", "apply"];
+                let mut args = super::forecast::ALGORITHM.to_vec();
+                args.extend(["stash", "apply"]);
                 if *index {
                     args.push("--index")
                 }

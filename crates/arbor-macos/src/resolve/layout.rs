@@ -87,13 +87,7 @@ impl Controls {
             CHANGES,
         );
         symbol(&back, "chevron.backward");
-        let name = s
-            .repo
-            .root
-            .canonical
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy();
+        let name = folder_name(&s.repo);
         let head = s
             .status
             .head

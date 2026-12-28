@@ -87,7 +87,10 @@ impl ResolutionEditor {
     }
     fn active(&self) -> Option<(NSRange, Mark)> {
         let (before, after, kind) = self.ivars().span.get()?;
-        let length = self.string().length().checked_sub(before + after)?;
+        let length = self
+            .string()
+            .length()
+            .checked_sub(before.saturating_add(after))?;
         Some((NSRange::new(before, length), kind))
     }
     fn permits(&self, change: NSRange) -> bool {
@@ -264,10 +267,13 @@ pub(super) fn present(view: &NSTextView, text: &str, first: usize, span: Option<
         .max(3);
     v.setTextContainerInset(NSSize::new((digits as f64) * code_size() * 0.64 + 16., 10.));
     if let Some((r, kind)) = span {
-        let suffix = v.string().length() - r.location - r.length;
+        // A span outside the text leaves no part of it editable.
+        let end = r.location.saturating_add(r.length);
+        let suffix = v.string().length().checked_sub(end).unwrap_or(usize::MAX);
         v.ivars().span.set(Some((r.location, suffix, kind)));
     }
-    let range = span.map_or(NSRange::new(0, 0), |(r, _)| r);
+    let mut range = span.map_or(NSRange::new(0, 0), |(r, _)| r);
+    range.location = range.location.min(v.string().length());
     v.setSelectedRange(NSRange::new(range.location, 0));
     v.scrollRangeToVisible(NSRange::new(0, 0));
     v.scrollRangeToVisible(NSRange::new(range.location, 0));

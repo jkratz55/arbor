@@ -62,7 +62,7 @@ impl Transaction<'_> {
     async fn blob(&self, oid: &Oid) -> Result<Vec<u8>> {
         self.read(&["cat-file", "blob", oid.full()]).await
     }
-    pub(super) async fn check_filters(&self, path: &RepoPath) -> Result<()> {
+    pub(super) async fn check_filters(&self, path: &RepoPath, advice: &str) -> Result<()> {
         let raw = self
             .read(&[
                 "check-attr".as_ref() as &OsStr,
@@ -88,7 +88,7 @@ impl Transaction<'_> {
                 && values
                     .iter()
                     .all(|v| matches!(*v, b"unspecified" | b"unset")),
-            "This path uses Git attributes. Use a whole-file action."
+            "This path uses Git attributes. {advice}"
         );
         let cfg = self
             .git
@@ -103,7 +103,7 @@ impl Transaction<'_> {
             .await?;
         ensure!(
             cfg.code == Some(1) || cfg.success()?.trim_ascii() == b"false",
-            "Line ending conversion requires a whole-file action."
+            "This path uses line ending conversion. {advice}"
         );
         Ok(())
     }
@@ -203,7 +203,7 @@ impl Transaction<'_> {
                             }
                         }
                         if !selection.is_empty() {
-                            self.check_filters(path).await?;
+                            self.check_filters(path, "Use a whole-file action.").await?;
                             ensure!(mode != 0o120000, "Cannot select lines in a symlink.");
                             let edit=patch.selected(&data,selection).context("Selection cannot be applied safely. Select a complete replacement or stage the file.")?;
                             self.run(

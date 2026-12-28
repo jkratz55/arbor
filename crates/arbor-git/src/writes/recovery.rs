@@ -218,7 +218,7 @@ impl Transaction<'_> {
             "Include this skip-worktree path with Git before discarding."
         );
         let name = OsStr::from_bytes(path.bytes());
-        self.check_filters(path).await?;
+        self.check_filters(path, DISCARD_ELSEWHERE).await?;
         let args: [&OsStr; 5] = [
             "ls-files".as_ref(),
             "--stage".as_ref(),
@@ -272,31 +272,9 @@ impl Transaction<'_> {
             .as_ref()
             .map(|file| self.protect_file(path, file.mode, &file.bytes))
             .transpose()?;
-        // Isolate Git's writes. It can never overwrite a newly saved file
-        // while materializing the stage-zero blob. Filtered paths are refused.
-        let scratch = tempfile::Builder::new()
-            .prefix("arbor-discard-")
-            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .tempdir()?;
-        let cmd: [&OsStr; 6] = [
-            "--work-tree".as_ref(),
-            scratch.path().as_os_str(),
-            "restore".as_ref(),
-            "--worktree".as_ref(),
-            "--".as_ref(),
-            name,
-        ];
-        self.run(&cmd, &[]).await?;
-        let candidate = scratch.path().join(name);
-        let meta = candidate.symlink_metadata()?;
-        ensure!(
-            meta.is_file()
-                && meta.nlink() == 1
-                && meta.len() == staged.len() as u64
-                && fs::read(&candidate)? == staged,
-            "Git produced different contents. The working file was left alone."
-        );
-        self.check_filters(path).await?;
+        // Without filters or conversion, a checkout writes the blob as it is.
+        // git restore would also update the live index and run hooks.
+        self.check_filters(path, DISCARD_ELSEWHERE).await?;
         self.ready().await?;
         ensure!(
             Some(disk(&s.repo, path)?) == patch.disk,
@@ -324,6 +302,8 @@ impl Transaction<'_> {
         ))
     }
 }
+
+const DISCARD_ELSEWHERE: &str = "Discard it with git restore instead.";
 
 pub(in crate::writes) fn restore_target(s: &Snapshot, record: &Archive) -> Result<Regular> {
     verify(&s.repo)?;

@@ -369,9 +369,42 @@ fn exchange(
             "Concurrent edit preserved at {}. Inspect both versions before continuing.",
             tmp.path().display()
         );
+        if let Some(file) = new.and(tmp.as_file().as_ref()) {
+            keep_access(&dir, tmp_name, file).with_context(|| {
+                format!(
+                    "Could not keep the file's access control list. The previous file is saved at {}.",
+                    tmp.path().display()
+                )
+            })?;
+        }
         unix::unlinkat(&dir, tmp_name, AtFlags::empty())?;
     }
     dir.sync_all()?;
+    Ok(())
+}
+
+/// macOS lists access control entries nowhere among extended attributes. Copy
+/// them after the exchange, since they can forbid moving or deleting a file.
+#[cfg(target_vendor = "apple")]
+fn keep_access(dir: &fs::File, previous: &OsStr, file: &fs::File) -> Result<()> {
+    let old = fs::File::from(unix::openat(dir, previous, READ, Mode::empty())?);
+    let state = unix::copyfile_state_alloc()?;
+    // SAFETY: the state was just allocated, is used for one copy between two
+    // open descriptors, and is freed exactly once afterwards.
+    #[expect(unsafe_code, reason = "Only copy the access control list")]
+    let copied = unsafe {
+        let copied = unix::fcopyfile(&old, file, state, unix::CopyfileFlags::ACL);
+        let _ = unix::copyfile_state_free(state);
+        copied
+    };
+    match copied {
+        Ok(()) | Err(rustix::io::Errno::NOTSUP) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+#[cfg(target_os = "linux")]
+fn keep_access(_: &fs::File, _: &OsStr, _: &fs::File) -> Result<()> {
+    // POSIX lists are extended attributes there, and such files are refused.
     Ok(())
 }
 

@@ -435,6 +435,13 @@ fn leaves_files_alone(action: &Action, operation: Operation) -> bool {
     }
 }
 
+const HOOK_FAILED: &str = ". The post-checkout hook reported a failure. Check what it does.";
+
+/// A hook may add files of its own.
+fn tracked_clean(s: &Snapshot) -> bool {
+    s.status.changes.iter().all(|c| c.code == b'?')
+}
+
 /// Committing never touches unstaged edits, but a hook can set them aside and
 /// be stopped before restoring them. Report that instead of a clean checkout.
 fn displaced_edits(plan: &Plan, now: &Snapshot) -> Option<String> {
@@ -591,6 +598,48 @@ impl Transaction<'_> {
         git.run(self.root(), args, input, &self.token, 2 * MIB, false)
             .await?
             .success()
+    }
+    /// Git reports a failing post-checkout hook like a failed switch, although
+    /// the checkout is complete. Look at the result before reporting either.
+    async fn switch(&self, args: &[&str], expected: &Head) -> Result<&'static str> {
+        let Err(error) = self.run(args, &[]).await else {
+            return Ok("");
+        };
+        if self.token.canceled() {
+            return Err(error);
+        }
+        let Ok(now) = self.current().await else {
+            return Err(error);
+        };
+        if now.status.head.as_ref() != Some(expected) || now.operation != Operation::Idle {
+            return Err(error);
+        }
+        ensure!(
+            tracked_clean(&now),
+            "Git switched to {} but reported a problem, and some files differ from that branch. {error}",
+            expected.label()
+        );
+        Ok(HOOK_FAILED)
+    }
+    async fn clean_checkout(&self, repo: &Checkout) -> bool {
+        !self.token.canceled()
+            && self
+                .git
+                .snapshot(Arc::new(repo.clone()), &self.token)
+                .await
+                .is_ok_and(|now| now.operation == Operation::Idle && tracked_clean(&now))
+    }
+    /// Keep the approved text. Only `strip` and an edited message drop lines
+    /// that start with a comment mark, and nobody edits this one again.
+    async fn message_cleanup(&self) -> Result<&'static str> {
+        let value = self
+            .git
+            .config(self.root(), "commit.cleanup", &self.token)
+            .await?;
+        Ok(match value.as_deref() {
+            Some("verbatim") => "--cleanup=verbatim",
+            _ => "--cleanup=whitespace",
+        })
     }
     fn protect_file(&mut self, path: &RepoPath, mode: u32, data: &[u8]) -> Result<i64> {
         let proof = self
@@ -818,6 +867,7 @@ impl Transaction<'_> {
                 } else {
                     (tip.cloned().into_iter().collect(), identity.author.clone())
                 };
+                let cleanup = self.message_cleanup().await?;
                 let prepared = Box::pin(self.prepare_tree()).await?;
                 self.token.report_phase("Rechecking the commit");
                 self.ready_checked(|| prepared.check(&s.repo)).await?;
@@ -826,7 +876,7 @@ impl Transaction<'_> {
                     parents,
                     author,
                 });
-                let mut args = vec!["commit"];
+                let mut args = vec!["commit", cleanup];
                 if amend {
                     args.push("--amend");
                 }
@@ -884,19 +934,22 @@ impl Transaction<'_> {
                         .await?;
                 }
                 self.ready().await?;
+                let mut note = "";
                 if *switch {
-                    self.run(
-                        &[
-                            "switch",
-                            "--no-overwrite-ignore",
-                            "--no-recurse-submodules",
-                            "-c",
-                            name,
-                            start.full(),
-                        ],
-                        &[],
-                    )
-                    .await?;
+                    let expected = Head::Attached(name.as_bytes().to_vec(), start.clone());
+                    note = self
+                        .switch(
+                            &[
+                                "switch",
+                                "--no-overwrite-ignore",
+                                "--no-recurse-submodules",
+                                "-c",
+                                name,
+                                start.full(),
+                            ],
+                            &expected,
+                        )
+                        .await?;
                 } else {
                     self.run(&["branch", "--no-track", name, start.full()], &[])
                         .await?;
@@ -923,7 +976,7 @@ impl Transaction<'_> {
                         "Checkout changed during branch creation."
                     )
                 }
-                Ok(format!("Created {name} at {}", start.short()))
+                Ok(format!("Created {name} at {}{note}", start.short()))
             }
             Action::Switch { branch, tip } => {
                 self.valid_name(branch).await?;
@@ -950,23 +1003,25 @@ impl Transaction<'_> {
                 let current = head.oid();
                 self.git.check_blobs(s, current, tip, &self.token).await?;
                 self.ready().await?;
-                self.run(
-                    &[
-                        "switch",
-                        "--no-overwrite-ignore",
-                        "--no-recurse-submodules",
-                        "--no-guess",
-                        branch,
-                    ],
-                    &[],
-                )
-                .await?;
+                let expected = Head::Attached(branch.as_bytes().to_vec(), tip.clone());
+                let note = self
+                    .switch(
+                        &[
+                            "switch",
+                            "--no-overwrite-ignore",
+                            "--no-recurse-submodules",
+                            "--no-guess",
+                            branch,
+                        ],
+                        &expected,
+                    )
+                    .await?;
                 ensure!(
                     self.current().await?.status.head
                         == Some(Head::Attached(branch.as_bytes().to_vec(), tip.clone())),
                     "Switch could not be verified."
                 );
-                Ok(format!("Switched to {branch}"))
+                Ok(format!("Switched to {branch}{note}"))
             }
             Action::Undo { operation } => {
                 let Head::Attached(branch, id) = head else {

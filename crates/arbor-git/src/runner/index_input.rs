@@ -135,6 +135,16 @@ impl<'a> Records<'a> {
     }
 }
 
+/// Git exited or closed its input early. Its own diagnostic says more.
+#[derive(Debug)]
+pub(super) struct Unread;
+impl std::fmt::Display for Unread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Git stopped before reading all of its input.")
+    }
+}
+impl std::error::Error for Unread {}
+
 pub(super) enum Input<'a> {
     Bytes(&'a [u8]),
     Index(&'a Records<'a>, IndexGuard<'a>),
@@ -160,6 +170,18 @@ impl Input<'_> {
 
     pub(super) async fn send(
         self,
+        stdin: ChildStdin,
+        probe: Option<PipeReader>,
+        exited: &tokio::sync::Notify,
+    ) -> std::io::Result<Option<anyhow::Error>> {
+        match self.write(stdin, probe, exited).await {
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(Some(Unread.into())),
+            result => result,
+        }
+    }
+
+    async fn write(
+        self,
         mut stdin: ChildStdin,
         probe: Option<PipeReader>,
         exited: &tokio::sync::Notify,
@@ -177,7 +199,7 @@ impl Input<'_> {
                 };
                 tokio::select! {
                     result=drained=>result?,
-                    _=exited.notified()=>return Ok(Some(anyhow::anyhow!("Git stopped before accepting the index update."))),
+                    _=exited.notified()=>return Ok(Some(Unread.into())),
                     _=tokio::time::sleep(Duration::from_secs(15))=>return Err(std::io::ErrorKind::TimedOut.into()),
                 }
                 drop(reader);

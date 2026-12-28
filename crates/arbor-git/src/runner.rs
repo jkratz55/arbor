@@ -722,6 +722,25 @@ impl Runner {
         .await
     }
 
+    pub(super) async fn setup_listing(
+        &self,
+        directory: &std::fs::File,
+        cancel: &Cancellation,
+        consumer: Consumer<'_>,
+    ) -> Result<()> {
+        Box::pin(self.run_process(
+            WorkingDirectory::Setup(directory),
+            &["ls-files", "-z"],
+            Input::Bytes(&[]),
+            cancel,
+            Destination::Streaming(256 * MIB, consumer),
+            true,
+        ))
+        .await?
+        .success()?;
+        Ok(())
+    }
+
     async fn run_process(
         &self,
         root: WorkingDirectory<'_>,
@@ -759,7 +778,6 @@ impl Runner {
             // Git's protocol allowlist does not constrain git-lfs's own HTTP client.
             // A checkout must not download assets as a side effect of switching refs.
             .env("GIT_LFS_SKIP_SMUDGE", "1")
-            .env("LC_ALL", "C")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_EDITOR", "false")
             .env("GIT_SEQUENCE_EDITOR", "false")
@@ -769,8 +787,22 @@ impl Runner {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .process_group(0)
             .kill_on_drop(true);
+        if read_only {
+            // Keep the plain spawn path here. macOS can kill a forked child
+            // before exec while another thread first uses a system library.
+            cmd.env("LC_ALL", "C").process_group(0);
+        } else {
+            // Hooks inherit this. Ruby and others read files as ASCII in the C
+            // locale. Git's own messages stay in English for diagnostics.
+            let utf8 = if cfg!(target_os = "macos") {
+                "en_US.UTF-8"
+            } else {
+                "C.UTF-8"
+            };
+            cmd.env("LC_MESSAGES", "C").env("LC_CTYPE", utf8);
+            child_lease::own_session(&mut cmd);
+        }
         // Apply to the whole process, including checkout helpers. A
         // replacement can appear even after the last snapshot check.
         if self.stored_objects {
@@ -812,7 +844,10 @@ impl Runner {
             let command = args.first().and_then(|v| v.as_ref().to_str());
             let allowed = match root {
                 WorkingDirectory::Setup(_) => {
-                    matches!(command, Some("read-tree" | "checkout-index" | "diff-index"))
+                    matches!(
+                        command,
+                        Some("read-tree" | "checkout-index" | "diff-index" | "ls-files")
+                    )
                 }
                 WorkingDirectory::Absolute(_) => matches!(
                     command,
@@ -885,7 +920,7 @@ impl Runner {
         if matches!(root, WorkingDirectory::Setup(_))
             && matches!(
                 verb,
-                Some("read-tree" | "checkout-index" | "diff-index" | "hook")
+                Some("read-tree" | "checkout-index" | "diff-index" | "ls-files" | "hook")
             )
         {
             // Keep materialization relative to the pinned checkout. Never
@@ -905,6 +940,14 @@ impl Runner {
         ) {
             cmd.args(["-c", "user.useConfigOnly=true"]);
         }
+        // Every message Arbor passes in or reads back is UTF-8. A legacy
+        // preference would only store those bytes under the wrong name.
+        cmd.args([
+            "-c",
+            "i18n.commitEncoding=UTF-8",
+            "-c",
+            "i18n.logOutputEncoding=UTF-8",
+        ]);
         // A preference for submodule logs drops file headers, and its diff
         // form runs commands configured by the nested repository.
         if matches!(verb, Some("diff" | "diff-tree")) {
@@ -964,6 +1007,13 @@ impl Runner {
         if let Some(url) = endpoint {
             crate::setup::endpoint(url, self.isolated)?;
             let https = url.starts_with("https://");
+            if !https {
+                // ssh would otherwise ask on the terminal that started Arbor,
+                // and wait there out of sight. Agents and the keychain still
+                // work. Git itself would use this program for HTTPS sign-in.
+                cmd.env("SSH_ASKPASS", "/usr/bin/false")
+                    .env("SSH_ASKPASS_REQUIRE", "force");
+            }
             let resolve_only = verb == Some("ls-remote")
                 && words.get(1).is_some_and(|arg| arg.as_ref() == "--get-url");
             if !resolve_only {
@@ -1043,7 +1093,11 @@ impl Runner {
         };
         if let Some(Ok((refused, (bytes, truncated), (diagnostics, _), status))) = outcome {
             writer.reaped();
-            if let Some(error) = refused {
+            // Git explains why it stopped reading. Only a claimed success
+            // without all of the input needs our own error.
+            if let Some(error) = refused
+                && (status.success() || !error.is::<index_input::Unread>())
+            {
                 return Err(error);
             }
             ensure!(!truncated, Limit);
@@ -1101,6 +1155,30 @@ mod tests {
     fn fake(f: &Fixture, script: &str) -> Runner {
         Runner::new(f.git_script(script), f.home().to_owned()).unwrap()
     }
+    #[tokio::test]
+    async fn an_early_exit_keeps_gits_own_reason() {
+        let f = Fixture::new("sha1");
+        let token = Cancellation::default();
+        // More than a pipe holds, so the write is cut short.
+        let input = vec![b'x'; 4 * MIB];
+        let run = async |script: &str| {
+            fake(&f, script)
+                .run(&f.root, &["apply", "-"], &input, &token, MIB, false)
+                .await
+        };
+        let out = run("#!/bin/sh\necho 'fatal: index.lock' >&2\nexit 128\n")
+            .await
+            .unwrap();
+        assert_eq!(out.code, Some(128));
+        let reason = out.success().unwrap_err().to_string();
+        assert!(reason.contains("Index locked"), "{reason}");
+        // Success without reading everything is still refused.
+        let Err(error) = run("#!/bin/sh\nexit 0\n").await else {
+            panic!("accepted unread input")
+        };
+        assert!(error.to_string().contains("before reading all"));
+    }
+
     #[tokio::test]
     async fn version_and_discovery_never_execute_in_untrusted_checkout() {
         use arbor_app::{GitRead, Query};

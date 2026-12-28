@@ -482,10 +482,15 @@ impl Journal for Database {
         ensure!(count == 1, "Operation journal changed unexpectedly");
         Ok(())
     }
-    fn record_ref(&self, id: i64, name: &str, oid: &Oid) -> Result<()> {
-        ensure!(self.lock()?.execute("INSERT INTO recovery(operation,kind,locator,checksum,expires)
-            SELECT id,'ref',?2,?3,unixepoch()+2592000 FROM operations WHERE id=?1 AND finished IS NULL",
-            params![id,name,oid.full().as_bytes()])?==1,"Could not record the new recovery ref. Inspect Recovery before continuing.");
+    fn record_refs(&self, id: i64, refs: &[(String, Oid)]) -> Result<()> {
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for (name, oid) in refs {
+            ensure!(tx.execute("INSERT INTO recovery(operation,kind,locator,checksum,expires)
+                SELECT id,'ref',?2,?3,unixepoch()+2592000 FROM operations WHERE id=?1 AND finished IS NULL",
+                params![id,name,oid.full().as_bytes()])?==1,"Could not record the new recovery ref. Inspect Recovery before continuing.");
+        }
+        tx.commit()?;
         Ok(())
     }
     fn protect(&self, repo: &Checkout, backup: Backup<'_>) -> Result<ProtectedFile> {

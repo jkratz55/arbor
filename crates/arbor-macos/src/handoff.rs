@@ -115,7 +115,7 @@ impl Window {
         if let Some(path) = tool(merge) {
             match ask(
                 &tool_summary(merge),
-                &path.display().to_string(),
+                &shown_path(&path),
                 &["Cancel", "Change…", "Forget"],
             ) {
                 1 => {}

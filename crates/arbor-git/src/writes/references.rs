@@ -288,6 +288,18 @@ impl Transaction<'_> {
                             remote_name(new) && new != name,
                             "Enter a different, valid remote name."
                         );
+                        // Git would rename the remote, then stop halfway.
+                        let prefix = format!("refs/remotes/{new}/");
+                        if let Some(old) = s
+                            .refs
+                            .iter()
+                            .find(|r| r.name.starts_with(prefix.as_bytes()))
+                        {
+                            bail!(
+                                "Tracking branches from an earlier remote named {new} remain, such as {}. Delete them or choose another name.",
+                                arbor_domain::display_bytes(&old.name[b"refs/remotes/".len()..])
+                            );
+                        }
                         desired.name.clone_from(new)
                     }
                     RemotePush(_, new) => {
@@ -340,15 +352,17 @@ impl Transaction<'_> {
                 }
                 if matches!(op, RemoteRemove(..)) {
                     let prefix = format!("refs/remotes/{name}/");
-                    for (i, r) in s
+                    let copies = s
                         .refs
                         .iter()
                         .filter(|r| r.name.starts_with(prefix.as_bytes()))
                         .enumerate()
-                    {
-                        let protection = format!("refs/arbor/recovery/{}-{i}", self.id);
-                        self.protect_ref(protection, &r.object).await?;
-                    }
+                        .map(|(i, r)| {
+                            let name = format!("refs/arbor/recovery/{}-{i}", self.id);
+                            (name, r.object.clone())
+                        })
+                        .collect();
+                    self.protect_refs(copies).await?;
                 }
                 self.ready().await?;
                 let before = self.git.remote_list(&s.repo, &self.token).await?;
@@ -479,6 +493,7 @@ impl Transaction<'_> {
             configured == Some(format!("+refs/heads/*:refs/remotes/{remote}/*")),
             "Unsupported remote mapping."
         );
+        let mut note = "";
         if checkout {
             ensure!(
                 s.status.clean()
@@ -491,19 +506,21 @@ impl Transaction<'_> {
             let current = s.status.head.as_ref().and_then(Head::oid);
             self.git.check_blobs(s, current, tip, &self.token).await?;
             self.ready().await?;
-            self.run(
-                &[
-                    "switch",
-                    "--no-overwrite-ignore",
-                    "--no-recurse-submodules",
-                    "--track=direct",
-                    "-c",
-                    local,
-                    &remote_ref,
-                ],
-                &[],
-            )
-            .await?;
+            let head = Head::Attached(local.as_bytes().to_owned(), tip.clone());
+            note = self
+                .switch(
+                    &[
+                        "switch",
+                        "--no-overwrite-ignore",
+                        "--no-recurse-submodules",
+                        "--track=direct",
+                        "-c",
+                        local,
+                        &remote_ref,
+                    ],
+                    &head,
+                )
+                .await?;
         } else {
             ensure!(
                 matches!(&s.status.head,Some(Head::Attached(name,_)) if name==local.as_bytes())
@@ -539,6 +556,6 @@ impl Transaction<'_> {
                     == Some(remote),
             "Verify the branch and tracking configuration."
         );
-        Ok(format!("{local} tracks {upstream}"))
+        Ok(format!("{local} tracks {upstream}{note}"))
     }
 }

@@ -15,6 +15,14 @@ impl Runner {
             "Ambiguous merge base. Choose direct comparison or a specific starting commit.",
         )
     }
+    async fn empty_blob(&self, repo: &Checkout, request: &Trace, cancel: &Cancellation) -> bool {
+        let mut name = format!("{}:", request.id.full()).into_bytes();
+        name.extend_from_slice(request.path.bytes());
+        let args: [&OsStr; 3] = ["cat-file".as_ref(), "-s".as_ref(), OsStr::from_bytes(&name)];
+        self.read(&repo.root.canonical, &args, cancel)
+            .await
+            .is_ok_and(|size| size == b"0\n")
+    }
     pub async fn trace(
         &self,
         repo: &Checkout,
@@ -45,7 +53,11 @@ impl Runner {
         args.extend([request.id.full(), "--"]);
         let mut cmd = args.iter().map(OsStr::new).collect::<Vec<_>>();
         cmd.push(OsStr::from_bytes(request.path.bytes()));
-        let data = self.read(&repo.root.canonical, &cmd, cancel).await?;
+        let data = match self.read(&repo.root.canonical, &cmd, cancel).await {
+            // Git refuses any line range in an empty file.
+            Err(_) if request.blame && self.empty_blob(repo, &request, cancel).await => Vec::new(),
+            result => result?,
+        };
         let mut rows = if request.blame {
             parse_blame(&data, request.offset)?
         } else {
