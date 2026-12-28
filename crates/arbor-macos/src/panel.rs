@@ -46,6 +46,8 @@ pub struct Panel {
     pub stale: bool,
     /// Requested worktree scope while refreshing status, then the journal.
     pub(super) refreshing_activity: Option<bool>,
+    /// The footer to put back after a refresh that found no change.
+    pub(super) note: Option<Retained<NSString>>,
 }
 
 fn eligible(s: &Snapshot, log: &ActivityLog) -> Option<i64> {
@@ -261,6 +263,7 @@ impl Panel {
             selected: -2,
             stale: false,
             refreshing_activity: None,
+            note: None,
         }
     }
     fn rows(&mut self) {

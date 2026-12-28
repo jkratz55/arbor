@@ -77,6 +77,9 @@ pub struct Stop {
     pub onto: Option<Oid>,
     pub current: Option<String>,
     pub remaining: Vec<(String, Option<Oid>)>,
+    /// Git could not make this commit and nobody else has. Git still holds its
+    /// message, or HEAD has not moved since the rebase stopped.
+    pub unfinished: bool,
     pub blocked: Option<&'static str>,
 }
 
@@ -106,12 +109,25 @@ impl crate::Snapshot {
             }
     }
 
+    /// Git leaves a commit out without a word if its resolution stages
+    /// nothing. That differs from a step committed in a terminal, and from one
+    /// that Git put back on the list because a file was in its way.
+    fn drops_commit(&self) -> bool {
+        let staged = |side| self.status.changes.iter().any(|c| c.side == side);
+        !staged(crate::Side::Staged)
+            && !staged(crate::Side::Conflict)
+            && self.rebase_stop.as_ref().is_some_and(|stop| {
+                stop.unfinished
+                    && stop
+                        .remaining
+                        .first()
+                        .is_none_or(|(_, id)| *id != self.sequence_commit)
+            })
+    }
+
     /// Why Continue is unavailable.
     pub fn continue_issue(&self) -> &'static str {
-        let changes = &self.status.changes;
-        if self.operation == crate::Operation::Rebase
-            && self.skip_allowed()
-            && !changes.iter().any(|c| c.side == crate::Side::Conflict)
+        if self.operation == crate::Operation::Rebase && self.skip_allowed() && self.drops_commit()
         {
             "Nothing is staged for this commit, so Git would leave it out. Choose Skip to do that, or stage a change first."
         } else {
@@ -132,15 +148,7 @@ impl crate::Snapshot {
             crate::Operation::Merge => {
                 self.merge_parent.is_some() && self.prepared_message.is_some()
             }
-            // Git drops the commit without a word if nothing is staged.
-            crate::Operation::Rebase => {
-                self.skip_allowed()
-                    && self
-                        .status
-                        .changes
-                        .iter()
-                        .any(|c| c.side == crate::Side::Staged)
-            }
+            crate::Operation::Rebase => self.skip_allowed() && !self.drops_commit(),
             crate::Operation::CherryPick | crate::Operation::Revert => {
                 self.sequence_commit.is_some()
                     && self.prepared_message.is_some()

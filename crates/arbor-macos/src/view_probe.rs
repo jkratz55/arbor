@@ -192,6 +192,150 @@ pub fn run(
     h.w.end_panel();
     h.refresh();
 
+    // Choosing the scope on screen goes to its newest commit, and a branch
+    // scope shows that branch in the sidebar.
+    let state = |h: &Headless| h.w.snapshot.clone().unwrap();
+    h.w.open_scope(Scope::Current, state(&h));
+    h.settle();
+    h.w.files.as_ref().unwrap().select(60);
+    h.settle();
+    h.w.open_scope(Scope::Current, state(&h));
+    h.settle();
+    assert_eq!(h.w.files.as_ref().unwrap().table.selectedRow(), 0);
+    h.w.open_scope(Scope::Named(b"refs/heads/topic-75".to_vec()), state(&h));
+    h.settle();
+    h.w.command(CHANGES);
+    h.settle();
+    h.w.work
+        .refs
+        .as_ref()
+        .unwrap()
+        .table
+        .scrollPoint(NSPoint::new(0., 0.));
+    h.w.command(BACK);
+    h.settle();
+    let refs = h.w.work.refs.as_ref().unwrap().table.clone();
+    let row = refs.rectOfRow(refs.selectedRow());
+    let clip = refs.visibleRect();
+    assert!(row.origin.y >= clip.origin.y);
+    assert!(row.origin.y + row.size.height <= clip.origin.y + clip.size.height);
+
+    // Back leaves a commit that is gone, or is still being located.
+    let subject = |h: &Headless| h.w.history_target().map(|c| c.subject.clone());
+    for step in ["drop side", "commit"] {
+        h.w.command(ALL);
+        h.settle();
+        h.w.files.as_ref().unwrap().select(20);
+        h.settle();
+        let origin = subject(&h);
+        assert!(origin.is_some());
+        h.w.command(HISTORY);
+        h.settle();
+        while !h.w.work.finished {
+            h.w.command(MORE);
+            h.settle();
+        }
+        let row = match step {
+            "commit" => 300,
+            _ => {
+                let mut commits = h.w.work.history_data.iter();
+                commits.position(|c| c.subject == "side only").unwrap()
+            }
+        };
+        h.w.files.as_ref().unwrap().select(row);
+        h.settle();
+        touch(step, true);
+        h.w.refresh();
+        h.until("status", |w| !w.session.pending(Slot::Status));
+        if step == "commit" {
+            assert!(h.w.work.finished || h.w.session.pending(Slot::History));
+        } else {
+            h.settle();
+            assert!(subject(&h).is_none());
+        }
+        h.w.command(BACK);
+        h.settle();
+        assert_eq!(subject(&h), origin, "{step}");
+    }
+    h.w.command(CHANGES);
+    h.settle();
+
+    // A search that was left early, or was never valid, is forgotten.
+    for search in ["step 7", "since:20"] {
+        h.w.command(ALL);
+        h.settle();
+        let filter = h.w.work.filter.clone().unwrap();
+        filter.setStringValue(&ns(search));
+        h.w.selection_changed();
+        if search == "since:20" {
+            std::thread::sleep(Duration::from_millis(320));
+            h.settle();
+        }
+        h.w.command(CHANGES);
+        h.settle();
+        h.w.command(HISTORY);
+        h.settle();
+        assert!(h.w.work.history_data.len() >= 200, "{search}");
+    }
+    h.w.command(CHANGES);
+    h.settle();
+
+    // Prose follows its own direction, code never does.
+    let body = h.w.work.compose.body.clone().unwrap();
+    body.setString(ns_string!("שלום (Arbor)"));
+    let x = |view: &NSTextView, i: usize| {
+        // SAFETY: a TextKit 1 view on the main thread, and an index inside it.
+        let layout = unsafe { view.layoutManager() }.unwrap();
+        layout
+            .locationForGlyphAtIndex(layout.glyphIndexForCharacterAtIndex(i))
+            .x
+    };
+    assert!(x(&body, 0) > x(&body, 6));
+    body.setString(ns_string!(""));
+
+    // Review keeps its file, and a large selection does not block the window.
+    touch("many", true);
+    h.refresh();
+    let list = h.w.files.as_ref().unwrap().table.clone();
+    // SAFETY: AppKit accepts nil as the sender of selectAll:.
+    unsafe { list.selectAll(None) };
+    h.settle();
+    let selected = list.numberOfSelectedRows();
+    assert!(selected > 3000);
+    touch("seventh", true);
+    h.w.refresh();
+    let mut longest = Duration::ZERO;
+    while h.w.session.pending(Slot::Status) {
+        if let Some((_, answer)) = h.w.session.poll() {
+            let start = Instant::now();
+            h.w.handle(answer.unwrap());
+            longest = longest.max(start.elapsed());
+        }
+        Headless::spin();
+    }
+    let list = h.w.files.as_ref().unwrap().table.clone();
+    assert_eq!(list.numberOfSelectedRows(), selected);
+    assert!(longest < Duration::from_millis(1500), "{longest:?}");
+    touch("stage", true);
+    h.refresh();
+    h.w.command(REVIEW);
+    h.settle();
+    h.w.files.as_ref().unwrap().select(900);
+    h.settle();
+    let place = |h: &Headless| {
+        let list = &h.w.files.as_ref().unwrap().table;
+        let diff = h.w.detail.as_ref().unwrap().visibleRect().origin.y;
+        (list.selectedRow(), diff.round())
+    };
+    let before = place(&h);
+    assert!(before.0 == 900 && before.1 > 1000., "{before:?}");
+    touch("eighth", true);
+    h.refresh();
+    assert!(h.w.work.review);
+    assert_eq!(place(&h), before);
+    h.w.command(CHANGES);
+    h.settle();
+
     // A lookup that finishes during a refresh waits for it.
     h.w.refresh();
     let s = h.w.snapshot.clone().unwrap();
@@ -202,6 +346,6 @@ pub fn run(
     h.until("status", |w| !w.session.pending(Slot::Status));
     assert!(h.w.work.held.is_none());
     eprintln!(
-        "Verified focus, selections, scrolling, Find, History, a failed diff, a stale panel and a held lookup across rebuilds."
+        "Verified focus, selections, scrolling, Find, History, scopes, searches, Review, a failed diff, a stale panel and a held lookup across rebuilds."
     );
 }

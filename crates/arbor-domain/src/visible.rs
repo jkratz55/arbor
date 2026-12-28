@@ -5,19 +5,35 @@ const REORDER: char = '⇄';
 const INVISIBLE: char = '◌';
 const TAG: char = '🏷';
 
-/// Joiners are ordinary inside emoji and many scripts, also at the end of a
-/// word. Between ASCII letters they only make two identifiers look the same.
+/// Scripts whose letters change shape beside a joiner, so that one belongs to
+/// the spelling even at the end of a word.
+fn joining(c: char) -> bool {
+    matches!(
+        c,
+        '\u{600}'..='\u{8ff}'
+            | '\u{900}'..='\u{dff}'
+            | '\u{f00}'..='\u{109f}'
+            | '\u{1780}'..='\u{18af}'
+            | '\u{1a20}'..='\u{1bff}'
+            | '\u{a840}'..='\u{a87f}'
+            | '\u{a980}'..='\u{a9df}'
+            | '\u{fb50}'..='\u{fdff}'
+            | '\u{fe70}'..='\u{fefc}'
+    )
+}
+
+/// Joiners are ordinary inside emoji and many scripts. Beside letters that do
+/// not use them, they only make two identifiers look the same.
 fn expected_joiner(c: char, before: Option<char>, after: Option<char>) -> bool {
     let Some(before) = before else {
         return false;
     };
     if before.is_ascii() {
         // A Persian suffix on a Latin word or a number.
-        return c == '\u{200c}'
-            && before.is_ascii_alphanumeric()
-            && after.is_some_and(|c| !c.is_ascii() && c.is_alphabetic());
+        return c == '\u{200c}' && before.is_ascii_alphanumeric() && after.is_some_and(joining);
     }
-    !before.is_whitespace() && after.is_none_or(|c| !c.is_ascii_alphanumeric())
+    after.is_none_or(|c| !c.is_ascii())
+        || joining(before) && after.is_some_and(|c| !c.is_ascii_alphanumeric() && c != '_')
 }
 
 /// Scripts written without spaces mark word breaks with U+200B.
@@ -157,6 +173,10 @@ mod tests {
             ("ok\u{e0100}\u{e0101}", "ok🏷🏷"),
             ("a\u{200c}b c\u{200d} d", "a◌b c◌ d"),
             ("п\u{200c}ath", "п◌ath"),
+            ("let clé\u{200c} = 1;", "let clé◌ = 1;"),
+            ("user\u{200c}é()", "user◌é()"),
+            ("用户\u{200d}(x)", "用户◌(x)"),
+            ("имя\u{200c}_id", "имя◌_id"),
             ("ไทย\u{200b}x", "ไทย◌x"),
             ("// ok ✨\u{e0041}\u{e0042}", "// ok ✨🏷🏷"),
             ("🏴\u{e0067}x\u{e0067}", "🏴\u{e0067}x🏷"),

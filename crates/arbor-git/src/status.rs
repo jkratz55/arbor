@@ -657,6 +657,7 @@ pub(super) fn rebase_stop(
         onto,
         current: last.map(|(verb, _)| verb.clone()),
         remaining: todo.unwrap_or_default(),
+        unfinished: repo.git_dir.canonical.join("MERGE_MSG").exists(),
         blocked,
     })
 }

@@ -1,13 +1,22 @@
 use super::*;
 use arbor_app::operations::{ChangeKind, ChangeReview, Integration, MergeReview};
+/// Files that Abort and Skip leave to history. Status cannot see an edit that
+/// a filter hides, so the exact ones carry what they looked like.
+#[derive(Default)]
+struct Unchanged {
+    paths: std::collections::BTreeSet<RepoPath>,
+    stamps: std::collections::BTreeMap<RepoPath, crate::observation::Stamp>,
+}
+/// None also if a parent folder is gone or became a file.
+fn stamp(repo: &Checkout, path: &RepoPath) -> Option<crate::observation::Stamp> {
+    let path = repo.root.canonical.join(OsStr::from_bytes(path.bytes()));
+    path.symlink_metadata().ok().map(|m| (&m).into())
+}
 impl Transaction<'_> {
     /// Staged paths whose index and disk versions are the incoming commit's.
     /// History keeps those, so Abort and Skip need no copy of them, however
     /// large they are and whatever their type.
-    async fn unchanged_incoming(
-        &self,
-        op: Operation,
-    ) -> Result<std::collections::BTreeSet<RepoPath>> {
+    async fn unchanged_incoming(&self, op: Operation) -> Result<Unchanged> {
         let s = &self.plan.expected;
         let mut paths = std::collections::BTreeSet::new();
         let source = match op {
@@ -19,7 +28,7 @@ impl Transaction<'_> {
             _ => s.sequence_commit.as_ref().map(|id| id.full().to_owned()),
         };
         let Some(source) = source else {
-            return Ok(paths);
+            return Ok(Unchanged::default());
         };
         // A reverted root commit has no parent. Protect every path then.
         let Ok(differs) = self
@@ -35,7 +44,7 @@ impl Transaction<'_> {
             .await
         else {
             ensure!(!self.token.canceled(), "Canceled");
-            return Ok(paths);
+            return Ok(Unchanged::default());
         };
         for change in &s.status.changes {
             if change.side == Side::Staged {
@@ -53,7 +62,93 @@ impl Transaction<'_> {
         paths.retain(|path| {
             !s.features.skipped.contains(path) && !s.features.assumed_changes.contains(path)
         });
-        Ok(paths)
+        // A filter or line ending rule can store less than the file holds.
+        // Status calls such a file unmodified. Compare its actual bytes.
+        let converted: Vec<_> = paths
+            .iter()
+            .filter(|path| {
+                let path: &RepoPath = path;
+                (s.features.autocrlf || s.features.converted.contains(path))
+                    // Git LFS keeps the full contents in its own store.
+                    && !(s.features.lfs_available && s.features.large_files.contains(path))
+                    && !self
+                        .root()
+                        .join(OsStr::from_bytes(path.bytes()))
+                        .is_symlink()
+            })
+            .cloned()
+            .collect();
+        let mut stamps = std::collections::BTreeMap::new();
+        for path in &converted {
+            if let Some(seen) = stamp(&s.repo, path) {
+                stamps.insert(path.clone(), seen);
+            }
+        }
+        let exact = self.stored_exactly(&converted).await?;
+        for path in converted {
+            if !exact.contains(&path) || !stamps.contains_key(&path) {
+                paths.remove(&path);
+                stamps.remove(&path);
+            }
+        }
+        Ok(Unchanged { paths, stamps })
+    }
+
+    /// The files whose bytes on disk are the staged object, unconverted.
+    async fn stored_exactly(
+        &self,
+        paths: &[RepoPath],
+    ) -> Result<std::collections::BTreeSet<RepoPath>> {
+        let mut exact = std::collections::BTreeSet::new();
+        // Both commands take one name per line.
+        let paths: Vec<_> = paths
+            .iter()
+            .filter(|path| {
+                !path
+                    .bytes()
+                    .iter()
+                    .any(|b| matches!(b, b'\n' | b'\r' | b'"'))
+            })
+            .collect();
+        if paths.is_empty() {
+            return Ok(exact);
+        }
+        let lines = |prefix: &[u8]| -> Vec<u8> {
+            paths
+                .iter()
+                .flat_map(|path| [prefix, path.bytes(), b"\n"].concat())
+                .collect()
+        };
+        let run = |args: &'static [&'static str], input: Vec<u8>| async move {
+            self.git
+                .run(self.root(), args, &input, &self.token, 32 * MIB, true)
+                .await?
+                .success()
+        };
+        // On any failure keep a copy, as before.
+        let (Ok(disk), Ok(index)) = (
+            run(
+                &["hash-object", "--no-filters", "--stdin-paths"],
+                lines(b""),
+            )
+            .await,
+            run(&["cat-file", "--batch-check=%(objectname)"], lines(b":0:")).await,
+        ) else {
+            ensure!(!self.token.canceled(), "Canceled");
+            return Ok(exact);
+        };
+        let rows = |data: &[u8]| -> Vec<Option<Oid>> {
+            data.split(|b| *b == b'\n').map(Oid::parse).collect()
+        };
+        let (disk, index) = (rows(&disk), rows(&index));
+        if disk.len() == paths.len() + 1 && index.len() == disk.len() {
+            for ((path, disk), index) in paths.into_iter().zip(disk).zip(index) {
+                if disk.is_some() && disk == index {
+                    exact.insert(path.clone());
+                }
+            }
+        }
+        Ok(exact)
     }
 
     pub(super) async fn integrate(&mut self, step: &Integration) -> Result<String> {
@@ -62,7 +157,9 @@ impl Transaction<'_> {
         let tip = head.oid().context("Initial commit required.")?;
         let op = s.operation;
         let mut originals = Vec::new();
-        let mut untracked = None;
+        let mut untracked: Option<RepoPath> = None;
+        let mut blockers: Vec<(RepoPath, RepoPath)> = Vec::new();
+        let mut unchanged = std::collections::BTreeMap::new();
         let mut folders = Vec::new();
         let mut listed = Vec::new();
         let mut input = Vec::new();
@@ -207,16 +304,44 @@ impl Transaction<'_> {
                         })
                         .collect();
                     let incoming = self.unchanged_incoming(op).await?;
+                    // A file that took the name of a deleted folder. Status
+                    // names it too, unless it is ignored.
+                    let mut taken = std::collections::BTreeSet::new();
+                    for path in &paths {
+                        if let Some(name) = files::blocker(&s.repo, path)? {
+                            blockers.push(((*path).clone(), name.clone()));
+                            if !paths.contains(&name) || vacated.contains(&name) {
+                                taken.insert(name);
+                            }
+                        }
+                    }
+                    for path in &taken {
+                        let file = files::Regular::read(&s.repo, path).map_err(|error| {
+                            anyhow::anyhow!(
+                                "{} is in the way of a folder that Git restores, and could not be backed up. {error} Move it first.",
+                                path.display()
+                            )
+                        })?;
+                        self.protect_file(path, file.mode, &file.bytes)?;
+                        untracked.get_or_insert_with(|| path.clone());
+                        originals.push((path.clone(), Some(file.restore_check(s.index))));
+                    }
                     for path in paths {
+                        if taken.contains(path) {
+                            continue;
+                        }
+                        if blockers.iter().any(|(name, _)| name == path) {
+                            continue;
+                        }
                         if vacated.contains(path) && files::is_folder(&s.repo, path) {
                             folders.push(path.clone());
                             continue;
                         }
                         // The incoming commit keeps this exact version.
-                        if incoming.contains(path) && !vacated.contains(path) {
+                        if incoming.paths.contains(path) && !vacated.contains(path) {
                             continue;
                         }
-                        let expected = if files::absent(&s.repo, path)? {
+                        let expected = if files::vacant(&s.repo, path)? {
                             None
                         } else {
                             let file = files::Regular::read(&s.repo, path).map_err(|error| {
@@ -227,11 +352,11 @@ impl Transaction<'_> {
                             })?;
                             self.protect_file(path, file.mode, &file.bytes)?;
                             if vacated.contains(path) {
-                                untracked.get_or_insert(path);
+                                untracked.get_or_insert_with(|| path.clone());
                             }
                             Some(file.restore_check(s.index))
                         };
-                        originals.push((path, expected));
+                        originals.push((path.clone(), expected));
                     }
                     for folder in &folders {
                         let args: [&OsStr; 4] = [
@@ -247,6 +372,7 @@ impl Transaction<'_> {
                         }
                     }
                     files::check_folders(&s.repo, step.title(), &self.token, &folders, &listed)?;
+                    unchanged = incoming.stamps;
                 }
                 if step == &Integration::Continue && op != Operation::Rebase {
                     // Git strips every line that starts with its comment mark
@@ -323,11 +449,25 @@ impl Transaction<'_> {
             if let Some(tree) = &approved_tree {
                 tree.check(&s.repo)?;
             }
-            for (path, expected) in originals {
+            for (path, name) in &blockers {
+                ensure!(
+                    files::blocker(&s.repo, path)?.as_ref() == Some(name),
+                    "{} changed during backup. Review it before trying again.",
+                    name.display()
+                );
+            }
+            for (path, seen) in &unchanged {
+                ensure!(
+                    stamp(&s.repo, path).as_ref() == Some(seen),
+                    "{} changed during backup. Review it before trying again.",
+                    path.display()
+                );
+            }
+            for (path, expected) in &originals {
                 let unchanged = match expected {
-                    None => files::absent(&s.repo, path)?,
+                    None => files::vacant(&s.repo, path)?,
                     Some(stamp) => files::Regular::read(&s.repo, path)
-                        .is_ok_and(|current| current.restore_check(s.index) == stamp),
+                        .is_ok_and(|current| &current.restore_check(s.index) == stamp),
                 };
                 ensure!(
                     unchanged,

@@ -68,6 +68,18 @@ impl std::fmt::Display for RefBlocked {
 }
 impl std::error::Error for RefBlocked {}
 
+/// Another fetch holds the name, or this disk cannot tell two branches apart.
+#[derive(Debug)]
+pub(crate) struct RefTaken;
+impl std::fmt::Display for RefTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "Git could not update a tracking branch. Another fetch may be running. Try again when it finishes.",
+        )
+    }
+}
+impl std::error::Error for RefTaken {}
+
 /// Every read can be canceled. These only bound one nobody is watching.
 #[derive(Clone, Copy)]
 pub(crate) struct Limits {
@@ -84,7 +96,7 @@ impl Limits {
             Some("ls-remote") if word(1) != Some("--get-url") => self.network,
             Some(
                 "status" | "ls-files" | "log" | "rev-list" | "blame" | "merge-tree" | "diff"
-                | "diff-tree",
+                | "diff-tree" | "hash-object",
             ) => self.scan,
             _ => self.local,
         }
@@ -103,6 +115,16 @@ impl Output {
             let hint = String::from_utf8_lossy(&self.diagnostics);
             if let Some(blocked) = RefBlocked::find(&hint) {
                 return Err(blocked.into());
+            }
+            if [
+                "cannot lock ref 'refs/remotes/",
+                "cannot update the ref 'refs/remotes/",
+                "couldn't set 'refs/remotes/",
+            ]
+            .iter()
+            .any(|text| hint.contains(text))
+            {
+                return Err(RefTaken.into());
             }
             let cause = if hint.contains("dubious ownership") {
                 "Repository ownership is unsafe. Check ownership before opening."
@@ -192,6 +214,8 @@ pub struct Runner {
     background: Arc<Semaphore>,
     leases: Vec<Arc<Lease>>,
     pub(crate) isolated: bool,
+    /// Let a read save the file times it checked, like git status by itself.
+    pub(crate) saves_times: bool,
 }
 
 fn split_progress(row: &[u8], marker: u8) -> Option<(&[u8], &[u8])> {
@@ -454,6 +478,7 @@ impl Runner {
             background: Arc::new(Semaphore::new(3)),
             leases: Vec::new(),
             isolated: false,
+            saves_times: false,
         })
     }
     pub(crate) fn for_forecast(&self, temporary: PathBuf, original: PathBuf) -> Self {
@@ -1047,7 +1072,7 @@ impl Runner {
                 }
             }
         }
-        if read_only {
+        if read_only && !self.saves_times {
             cmd.arg("--no-optional-locks");
         }
         cmd.args(args);

@@ -12322,3 +12322,439 @@ async fn an_explicit_refresh_saves_the_file_times_git_checked() {
     assert!(t.git.read(query, Cancellation::default()).await.is_err());
     fs::remove_file(t.f.root.join(".git/index.lock")).unwrap();
 }
+
+/// An ignored file stands where a deleted folder was. Git's abort replaces it.
+#[tokio::test]
+async fn abort_keeps_an_ignored_file_in_place_of_a_folder() {
+    for (op, autocrlf) in [
+        ("merge", "false"),
+        ("merge", "input"),
+        ("cherry-pick", "input"),
+    ] {
+        let f = plain(&[("dir/old", "tracked\n"), ("file", "base\n")]);
+        f.git(&["switch", "-c", "topic"]);
+        f.git(&["rm", "-r", "dir"]);
+        f.write("file", "topic\n");
+        f.git(&["commit", "-am", "Topic"]);
+        f.git(&["switch", "main"]);
+        f.write("file", "main\n");
+        f.git(&["commit", "-am", "Main"]);
+        let run = f.command().args([op, "topic"]).output().unwrap();
+        assert_eq!(run.status.code(), Some(1));
+        f.git(&["config", "core.autocrlf", autocrlf]);
+        f.write(".git/info/exclude", "/dir\n");
+        f.write("dir", "the only copy\n");
+        let t = Test::new(f);
+        let r = t.execute(Action::Integrate(Integration::Abort)).await;
+        let saved: Vec<_> =
+            t.db.archives(&t.repo)
+                .unwrap()
+                .iter()
+                .filter_map(|a| a.path.as_ref().map(|p| p.display()))
+                .collect();
+        assert!(r.unwrap().summary.contains("Your untracked file"), "{op}");
+        assert!(saved.iter().any(|p| p == "dir"), "{op}");
+        assert!(t.f.root.join("dir/old").is_file(), "{op}");
+    }
+}
+
+async fn switch_to_topic(f: Fixture) -> anyhow::Result<Receipt> {
+    let t = Test::new(f);
+    let tip = commit_id(&t, "topic");
+    let r = t
+        .execute(Action::Switch {
+            branch: "topic".into(),
+            tip,
+        })
+        .await;
+    if let Ok(r) = &r {
+        assert!(r.verified && r.summary.contains("already lists changes"));
+    }
+    r
+}
+
+/// The branch stores CRLF although its attributes ask for LF. Every fresh
+/// checkout of it shows the file as modified.
+#[tokio::test]
+async fn switch_to_a_branch_with_unnormalized_line_endings() {
+    let f = plain(&[("file", "base\n")]);
+    f.git(&["switch", "-c", "topic"]);
+    f.write("legacy.txt", "one\r\ntwo\r\n");
+    f.git(&["add", "."]);
+    f.git(&["commit", "-m", "CRLF"]);
+    f.write(".gitattributes", "*.txt text\n");
+    f.git(&["add", ".gitattributes"]);
+    f.git(&["commit", "-m", "Attributes"]);
+    f.git(&["switch", "-f", "main"]);
+    let r = switch_to_topic(f).await;
+    assert!(r.is_ok_and(|r| r.verified));
+}
+
+/// The same with a filter whose file was committed without it (Git LFS).
+#[tokio::test]
+async fn switch_to_a_branch_with_a_file_stored_without_its_filter() {
+    let f = plain(&[("file", "base\n")]);
+    f.git(&["config", "filter.big.clean", "sed s/raw/pointer/"]);
+    f.git(&["switch", "-c", "topic"]);
+    f.write("asset.big", "raw\n");
+    f.git(&["add", "."]);
+    f.git(&["commit", "-m", "Asset"]);
+    f.write(".gitattributes", "*.big filter=big\n");
+    f.git(&["add", ".gitattributes"]);
+    f.git(&["commit", "-m", "Attributes"]);
+    f.git(&["switch", "-f", "main"]);
+    let r = switch_to_topic(f).await;
+    assert!(r.is_ok_and(|r| r.verified));
+}
+
+/// A post-checkout hook that writes a tracked file and succeeds.
+#[tokio::test]
+async fn switch_with_a_hook_that_updates_a_tracked_file() {
+    let f = plain(&[("file", "base\n"), ("version", "none\n")]);
+    f.git(&["switch", "-c", "topic"]);
+    f.write("file", "topic\n");
+    f.git(&["commit", "-am", "Topic"]);
+    f.git(&["switch", "main"]);
+    let hook = f.root.join(".git/hooks/post-checkout");
+    fs::write(&hook, "#!/bin/sh\ngit rev-parse HEAD > version\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let r = switch_to_topic(f).await;
+    assert!(r.is_ok_and(|r| r.verified));
+}
+
+/// Names which differ only by case, as in the Linux sources.
+#[tokio::test]
+async fn switch_to_a_branch_with_names_that_share_one_file() {
+    let f = plain(&[("file", "base\n")]);
+    if !f.root.join("FILE").exists() {
+        return;
+    }
+    f.git(&["switch", "-c", "topic"]);
+    let one = String::from_utf8(f.git(&["rev-parse", "HEAD:file"])).unwrap();
+    f.write("x", "other\n");
+    let two = String::from_utf8(f.git(&["hash-object", "-w", "x"])).unwrap();
+    fs::remove_file(f.root.join("x")).unwrap();
+    for (name, id) in [("mark.h", &one), ("MARK.h", &two)] {
+        f.git(&[
+            "-c",
+            "core.ignorecase=false",
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{},{name}", id.trim()),
+        ]);
+    }
+    f.git(&["commit", "-m", "Both"]);
+    f.git(&["reset", "--hard"]);
+    f.git(&["switch", "-f", "main"]);
+    f.git(&["clean", "-fd"]);
+    let r = switch_to_topic(f).await;
+    assert!(r.is_ok_and(|r| r.verified));
+}
+
+/// How often does one failing fetch contact the server? Nothing leaves the
+/// machine: the wrapper answers both commands itself.
+#[tokio::test]
+async fn a_failed_fetch_contacts_the_server_once() {
+    use arbor_app::operations::Transfer;
+    let f = plain(&[("file", "base\n")]);
+    f.git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://example.invalid/team/app.git",
+    ]);
+    let shim = f.git_script(
+        r#"#!/bin/sh
+export GIT_CONFIG_NOSYSTEM=1
+unset XDG_CONFIG_HOME
+case " $* " in
+    *" ls-remote --get-url "*) ;;
+    *" fetch "*|*" ls-remote "*)
+        echo "$*" >> "$HOME/contacts"
+        echo "fatal: Authentication failed for 'https://example.invalid/team/app.git/'" >&2
+        exit 128 ;;
+esac
+exec /usr/bin/git "$@"
+"#,
+    );
+    let mut t = Test::new(f);
+    t.git = Runner::new(shim, t.f.home().to_owned()).unwrap();
+    let s = t.snapshot().await;
+    let plan = t
+        .git
+        .prepare(&s, Transfer::Fetch, "origin", &Cancellation::default())
+        .await
+        .unwrap();
+    assert!(t.execute(Action::Transfer(plan)).await.is_err());
+    let contacts = fs::read_to_string(t.f.home().join("contacts")).unwrap_or_default();
+    assert_eq!(contacts.lines().count(), 1);
+}
+
+#[tokio::test]
+async fn abort_refuses_when_a_link_took_the_name_of_a_folder() {
+    let f = plain(&[("dir/old", "tracked\n"), ("file", "base\n")]);
+    f.git(&["switch", "-c", "topic"]);
+    f.git(&["rm", "-r", "dir"]);
+    f.write("file", "topic\n");
+    f.git(&["commit", "-am", "Topic"]);
+    f.git(&["switch", "main"]);
+    f.write("file", "main\n");
+    f.git(&["commit", "-am", "Main"]);
+    assert!(
+        !f.command()
+            .args(["merge", "topic"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    f.write(".git/info/exclude", "/dir\n");
+    std::os::unix::fs::symlink("elsewhere", f.root.join("dir")).unwrap();
+    let t = Test::new(f);
+    let error = t.execute(Action::Integrate(Integration::Abort)).await;
+    assert!(error.unwrap_err().to_string().contains("dir is in the way"));
+    assert!(t.f.root.join("dir").is_symlink());
+    assert_eq!(t.snapshot().await.operation, Operation::Merge);
+}
+
+#[tokio::test]
+async fn abort_copies_what_a_conversion_leaves_out_but_not_exact_files() {
+    for (attributes, body, copied) in [
+        ("*.nb filter=strip\n", "code\noutput six hours\n", true),
+        ("*.nb text eol=lf\n", "code\r\n", true),
+        ("*.nb text eol=lf\n", "code\n", false),
+        ("* text=auto\n", "code\n", false),
+    ] {
+        let f = plain(&[(".gitattributes", attributes), ("file", "base\n")]);
+        f.git(&["config", "filter.strip.clean", "sed /^output/d"]);
+        f.git(&["switch", "-c", "topic"]);
+        f.write("work.nb", "code\n");
+        // Larger than any copy Arbor keeps, and stored as it is.
+        let large = fs::File::create(f.root.join("large.bin")).unwrap();
+        large.set_len(33 * 1024 * 1024).unwrap();
+        f.write("file", "topic\n");
+        f.git(&["add", "."]);
+        f.git(&["commit", "-m", "Topic"]);
+        f.git(&["switch", "main"]);
+        f.write("file", "main\n");
+        f.git(&["commit", "-am", "Main"]);
+        assert!(
+            !f.command()
+                .args(["merge", "topic"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        f.write("work.nb", body);
+        f.git(&["add", "work.nb"]);
+        let t = Test::new(f);
+        let r = t.execute(Action::Integrate(Integration::Abort)).await;
+        assert!(r.unwrap().verified, "{attributes}");
+        assert!(!t.f.root.join("work.nb").exists());
+        let saved = t.db.archives(&t.repo).unwrap();
+        let copy = saved
+            .iter()
+            .find(|a| a.path.as_ref().is_some_and(|p| p.bytes() == b"work.nb"));
+        assert_eq!(copy.is_some(), copied, "{attributes} {body:?}");
+        if let Some(copy) = copy {
+            let bytes = t.db.read_copy(&t.repo, copy.id).unwrap();
+            assert_eq!(bytes, body.as_bytes());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_rebase_goes_on_after_a_step_was_committed_or_put_back() {
+    // Resolved and committed in a terminal.
+    let f = plain(&[("file", "base\n")]);
+    f.git(&["switch", "-c", "topic"]);
+    f.write("file", "topic\n");
+    f.git(&["commit", "-am", "One"]);
+    f.write("two", "2\n");
+    f.git(&["add", "."]);
+    f.git(&["commit", "-m", "Two"]);
+    f.git(&["switch", "main"]);
+    f.write("file", "main\n");
+    f.git(&["commit", "-am", "Main"]);
+    f.git(&["switch", "topic"]);
+    assert!(
+        !f.command()
+            .args(["rebase", "main"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    f.write("file", "both\n");
+    f.git(&["add", "file"]);
+    f.git(&["commit", "-m", "One, resolved"]);
+    let committed = Test::new(f);
+
+    // Put back because a file was in the way, which is gone now.
+    let f = plain(&[("file", "base\n")]);
+    f.git(&["switch", "-c", "topic"]);
+    f.write("one", "1\n");
+    f.git(&["add", "."]);
+    f.git(&["commit", "-m", "One"]);
+    f.write("blocked", "2\n");
+    f.git(&["add", "."]);
+    f.git(&["commit", "-m", "Two"]);
+    f.git(&["switch", "main"]);
+    f.write("file", "main\n");
+    f.git(&["commit", "-am", "Main"]);
+    f.git(&["switch", "topic"]);
+    let hook = f.root.join(".git/hooks/post-commit");
+    fs::write(&hook, "#!/bin/sh\necho mine > blocked\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        !f.command()
+            .args(["rebase", "main"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    fs::remove_file(&hook).unwrap();
+    fs::remove_file(f.root.join("blocked")).unwrap();
+    let put_back = Test::new(f);
+
+    for (t, titles) in [
+        (committed, "Two\nOne, resolved\nMain\nBase\n"),
+        (put_back, "Two\nOne\nMain\nBase\n"),
+    ] {
+        assert!(t.snapshot().await.continue_allowed());
+        let r = t.execute(Action::Integrate(Integration::Continue)).await;
+        assert!(r.unwrap().verified);
+        let log = t.f.git(&["log", "--format=%s", "topic"]);
+        assert_eq!(String::from_utf8(log).unwrap(), titles);
+    }
+}
+
+/// Git words this collision differently for loose and packed branches, and for
+/// a branch in the way of a folder or the reverse.
+#[tokio::test]
+async fn fetch_leaves_out_a_folder_that_differs_by_case_from_a_branch() {
+    use arbor_app::operations::Transfer;
+    for packed in [false, true] {
+        for (tracked, new) in [("feature", "Feature/login"), ("Feature/login", "feature")] {
+            let f = plain(&[("file", "base\n")]);
+            if !f.root.join("FILE").exists() {
+                return;
+            }
+            let server = f.home().join("server.git");
+            let url = server.to_str().unwrap();
+            f.git(&["init", "--bare", "--ref-format=reftable", url]);
+            f.git(&["remote", "add", "origin", url]);
+            f.git(&["push", url, "main:main", &format!("main:{tracked}")]);
+            f.git(&["fetch", "origin"]);
+            if packed {
+                f.git(&["pack-refs", "--all"]);
+            }
+            f.git(&["push", url, &format!("main:{new}"), "main:other"]);
+            let t = Test::new(f);
+            let s = t.snapshot().await;
+            let c = Cancellation::default();
+            let plan = t.git.prepare(&s, Transfer::Fetch, "origin", &c).await;
+            let r = t.execute(Action::Transfer(plan.unwrap())).await.unwrap();
+            let left_out = format!("Left out {new}.");
+            assert!(r.verified && r.summary.contains(&left_out), "{}", r.summary);
+            let refs = t.f.git(&[
+                "for-each-ref",
+                "--format=%(refname:lstrip=3)",
+                "refs/remotes",
+            ]);
+            let refs = String::from_utf8(refs).unwrap();
+            let mut names: Vec<_> = refs.lines().collect();
+            names.sort_unstable();
+            let mut expected = vec![tracked, "main", "other"];
+            expected.sort_unstable();
+            assert_eq!(names, expected, "packed: {packed}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn abort_stops_when_a_hidden_edit_appears_while_it_makes_copies() {
+    let f = plain(&[
+        (".gitattributes", "*.nb filter=strip\n"),
+        ("file", "base\n"),
+    ]);
+    f.git(&["config", "filter.strip.clean", "sed /^output/d"]);
+    f.git(&["switch", "-c", "topic"]);
+    f.write("work.nb", "code\n");
+    f.write("file", "topic\n");
+    f.git(&["add", "."]);
+    f.git(&["commit", "-m", "Topic"]);
+    f.git(&["switch", "main"]);
+    f.write("file", "main\n");
+    f.git(&["commit", "-am", "Main"]);
+    let merge = f.command().args(["merge", "topic"]).output().unwrap();
+    assert!(!merge.status.success());
+    // Runs when Arbor protects the branch tip, after it chose what to copy.
+    let hook = f.root.join(".git/hooks/reference-transaction");
+    let script = "#!/bin/sh\n[ -e .late ] && exit\n: > .late\necho 'output late' >> work.nb\ngit add work.nb\n";
+    fs::write(&hook, script).unwrap();
+    f.write(".git/info/exclude", ".late\n");
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let t = Test::new(f);
+    let r = t.execute(Action::Integrate(Integration::Abort)).await;
+    let error = r.unwrap_err().to_string();
+    assert!(error.contains("work.nb changed during backup"), "{error}");
+    let left = fs::read_to_string(t.f.root.join("work.nb")).unwrap();
+    assert_eq!(left, "code\noutput late\n");
+}
+
+#[tokio::test]
+async fn continue_does_not_drop_a_step_after_a_hard_reset() {
+    let f = plain(&[("file", "base\n")]);
+    f.git(&["switch", "-c", "topic"]);
+    f.write("file", "topic\n");
+    f.git(&["commit", "-am", "One"]);
+    f.write("two", "2\n");
+    f.git(&["add", "."]);
+    f.git(&["commit", "-m", "Two"]);
+    f.git(&["switch", "main"]);
+    f.write("file", "main\n");
+    f.git(&["commit", "-am", "Main"]);
+    f.git(&["switch", "topic"]);
+    let rebase = f.command().args(["rebase", "main"]).output().unwrap();
+    assert!(!rebase.status.success());
+    f.git(&["reset", "--hard"]);
+    let t = Test::new(f);
+    let s = t.snapshot().await;
+    assert!(!s.continue_allowed() && s.skip_allowed());
+    assert!(s.continue_issue().contains("leave it out"));
+    // Redone and staged, it is an ordinary step again.
+    t.f.write("file", "both\n");
+    t.f.git(&["add", "file"]);
+    let r = t.execute(Action::Integrate(Integration::Continue)).await;
+    assert!(r.unwrap().verified);
+    let log = t.f.git(&["log", "--format=%s", "topic"]);
+    assert_eq!(String::from_utf8(log).unwrap(), "Two\nOne\nMain\nBase\n");
+}
+
+/// With several checkout workers Git words a failed file differently.
+#[tokio::test]
+async fn switch_reports_a_file_that_a_parallel_checkout_could_not_write() {
+    let f = plain(&[("file", "base\n")]);
+    f.git(&["switch", "-c", "topic"]);
+    for i in 0..8 {
+        f.write(&format!("dir/{i}"), format!("{i}\n"));
+    }
+    f.git(&["add", "."]);
+    f.git(&["commit", "-m", "Files"]);
+    f.git(&["switch", "main"]);
+    f.git(&["config", "checkout.workers", "2"]);
+    f.git(&["config", "checkout.thresholdForParallelism", "0"]);
+    fs::create_dir(f.root.join("dir")).unwrap();
+    fs::set_permissions(f.root.join("dir"), fs::Permissions::from_mode(0o555)).unwrap();
+    let t = Test::new(f);
+    let tip = commit_id(&t, "topic");
+    let branch = "topic".into();
+    let r = t.execute(Action::Switch { branch, tip }).await;
+    fs::set_permissions(t.f.root.join("dir"), fs::Permissions::from_mode(0o755)).unwrap();
+    let error = r.unwrap_err().to_string();
+    assert!(error.contains("some files differ"), "{error}");
+}

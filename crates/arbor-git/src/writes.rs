@@ -437,6 +437,27 @@ fn leaves_files_alone(action: &Action, operation: Operation) -> bool {
 
 const HOOK_FAILED: &str = ". The post-checkout hook reported a failure. Check what it does.";
 
+/// Git reports a file it could not replace, and then still exits normally.
+fn unwritten(diagnostics: &[u8]) -> bool {
+    diagnostics.split(|b| *b == b'\n').any(|line| {
+        line.strip_prefix(b"error: ").is_some_and(|text| {
+            [
+                &b"unable to unlink "[..],
+                b"unable to create ",
+                b"unable to write ",
+                b"unable to stat ",
+                b"unable to read ",
+                b"cannot create ",
+                b"failed to open file ",
+                b"failed to read ",
+            ]
+            .iter()
+            .any(|start| text.starts_with(start))
+                || text.ends_with(b" was not filtered properly")
+        })
+    })
+}
+
 /// A hook may add files of its own.
 fn tracked_clean(s: &Snapshot) -> bool {
     s.status.changes.iter().all(|c| c.code == b'?')
@@ -609,8 +630,14 @@ impl Transaction<'_> {
     }
     /// Git reports a failing post-checkout hook like a failed switch, although
     /// the checkout is complete. Look at the result before reporting either.
-    async fn switch(&self, args: &[&str], expected: &Head) -> Result<&'static str> {
-        let problem = match self.run(args, &[]).await {
+    async fn switch(&self, args: &[&str], expected: &Head) -> Result<String> {
+        verify(&self.plan.expected.repo)?;
+        let output = self
+            .git
+            .run(self.root(), args, &[], &self.token, 2 * MIB, false)
+            .await?;
+        let unwritten = unwritten(&output.diagnostics);
+        let problem = match output.success() {
             Err(error) if self.token.canceled() => return Err(error),
             result => result.err(),
         };
@@ -623,19 +650,25 @@ impl Transaction<'_> {
         }
         // Git moves HEAD and exits normally even if it could not replace a
         // file. The old contents would then look like edits to this branch.
-        if let Some(left) = now
+        let left = now
             .status
             .changes
             .iter()
             .find(|c| c.code != b'?' && !c.submodule)
-        {
-            bail!(
-                "Git switched to {}, but some files differ from that branch, such as {}. They may still hold the previous version. Review them in Changes before you commit.",
-                expected.label(),
-                left.path.display()
+            .map(|c| c.path.display());
+        if let Some(left) = left {
+            ensure!(
+                !unwritten && problem.is_none(),
+                "Git switched to {}, but some files differ from that branch, such as {left}. They may still hold the previous version. Review them in Changes before you commit.",
+                expected.label()
             );
+            // Every file was written. A branch can store a file differently
+            // from its own rules, and a hook can edit files.
+            return Ok(format!(
+                ". Git already lists changes there, such as {left}. Conversion rules or a hook can cause this."
+            ));
         }
-        Ok(if problem.is_some() { HOOK_FAILED } else { "" })
+        Ok(problem.map_or_else(String::new, |_| HOOK_FAILED.to_owned()))
     }
     async fn clean_checkout(&self, repo: &Checkout) -> bool {
         !self.token.canceled()
@@ -950,7 +983,7 @@ impl Transaction<'_> {
                         .await?;
                 }
                 self.ready().await?;
-                let mut note = "";
+                let mut note = String::new();
                 if *switch {
                     let expected = Head::Attached(name.as_bytes().to_vec(), start.clone());
                     note = self

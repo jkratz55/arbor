@@ -250,7 +250,31 @@ pub(super) fn mount(
         Retained::into_super(text),
     );
     view.setUsesFindBar(true);
+    code_style(&view);
     view
+}
+
+/// Typed and pasted text takes its style from the text beside it, or from the
+/// typing attributes. Set both, or its tabs would not line up.
+fn code_style(view: &NSTextView) {
+    use objc2_foundation::NSMutableCopying;
+    let rows = NSMutableParagraphStyle::new();
+    code_rows(&rows, 0);
+    view.setDefaultParagraphStyle(Some(&rows));
+    let typing = view.typingAttributes().mutableCopy();
+    // SAFETY: the key takes a paragraph style, and the range covers the text
+    // this view owns on the main thread.
+    unsafe {
+        typing.setObject_forKey(
+            &rows,
+            ProtocolObject::from_ref(NSParagraphStyleAttributeName),
+        );
+        view.setTypingAttributes(&typing);
+        if let Some(storage) = view.textStorage() {
+            let all = NSRange::new(0, storage.length());
+            storage.addAttribute_value_range(NSParagraphStyleAttributeName, &rows, all);
+        }
+    }
 }
 
 pub(super) fn present(view: &NSTextView, text: &str, first: usize, span: Option<(NSRange, Mark)>) {
@@ -259,6 +283,7 @@ pub(super) fn present(view: &NSTextView, text: &str, first: usize, span: Option<
         .expect("resolver editor");
     v.ivars().span.set(None);
     v.setString(&ns(text));
+    code_style(view);
     v.ivars().first.set(first);
     v.lines(text);
     let digits = (first + v.ivars().starts.borrow().len())

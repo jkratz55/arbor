@@ -518,7 +518,7 @@ impl Transaction<'_> {
             configured == Some(format!("+refs/heads/*:refs/remotes/{remote}/*")),
             "Unsupported remote mapping."
         );
-        let mut note = "";
+        let mut note = String::new();
         if checkout {
             ensure!(
                 s.status.clean()

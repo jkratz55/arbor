@@ -311,6 +311,7 @@ impl Window {
         }
         let now = self.snapshot.clone()?;
         if Arc::ptr_eq(&now, s) {
+            self.work.repeated = 0;
             return Some(answer);
         }
         // Fetch and Push depend little on the files that a build keeps
@@ -326,8 +327,11 @@ impl Window {
             }
             _ => None,
         };
+        self.work.repeated = self.work.repeated.saturating_add(1);
         match again {
-            Some((kind, query)) if self.transfer_current(&now, kind) => self.session.request(query),
+            Some((kind, query)) if self.work.repeated <= 5 && self.transfer_current(&now, kind) => {
+                self.session.request(query)
+            }
             _ => self.status.setStringValue(ns_string!(
                 "The repository changed before this was ready. Choose the command again."
             )),

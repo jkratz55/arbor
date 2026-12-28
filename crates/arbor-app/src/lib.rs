@@ -435,6 +435,14 @@ pub trait GitRead: Send + Sync + 'static {
         query: Query,
         cancel: Cancellation,
     ) -> impl Future<Output = Result<Answer>> + Send;
+    /// Let Git save the file times it checks, so the next status is quick.
+    fn save_times(
+        &self,
+        _repo: &Checkout,
+        _cancel: &Cancellation,
+    ) -> impl Future<Output = ()> + Send {
+        async {}
+    }
 }
 
 /// Check only a user-approved push address and a recorded ref. A late reply
@@ -635,11 +643,15 @@ impl Service {
                         Query::Status(repo)=>Some((repo.clone(),git.clone(),policy.clone())),
                         _=>None,
                     };
+                    // Waiting for a turn says nothing about this checkout.
+                    let admitted=Arc::new(std::sync::OnceLock::new());
+                    let began=admitted.clone();
                     // A panic must still produce an answer. Without one the
                     // window waits forever and can neither close nor quit.
                     let task=tokio::spawn(async move {
                         let cancel=stop;
                         let _read=policy.admit(&query,&cancel).await?;
+                        let _=began.set(std::time::Instant::now());
                         if let Query::FilterFiles(paths, query) = query {
                             let stop=cancel.clone();
                             return tokio::task::spawn_blocking(move || {
@@ -893,16 +905,20 @@ impl Service {
                     let result=task.await.unwrap_or_else(|_|Err(anyhow::anyhow!(
                         "Arbor hit an internal error and stopped this task. Check Activity before you repeat a change."
                     )));
+                    let slow=slow.filter(|_|result.is_ok()
+                        && admitted.get().is_some_and(|at|at.elapsed()>=SLOW_STATUS));
                     if !cancel.canceled() || matches!(key.slot, Slot::Setup | Slot::Write) {
                         tx.send(Event { key, result, elapsed:start.elapsed() }).await;
                     }
                     // Every later read would be as slow. Save the file times
                     // Git just checked, once, after the answer is on screen.
-                    if start.elapsed()>=SLOW_STATUS && !cancel.canceled()
-                        && let Some((repo,git,policy))=slow && policy.first_slow(&repo.git_dir)
-                        && let (Query::Rescan(repo,true),_idle)=policy.settle(Query::Rescan(repo,true))
+                    // Any write to this repository and a closed window end it.
+                    if !cancel.canceled()
+                        && let Some((repo,git,policy))=slow
+                        && let Some(_saving)=policy.save_times(&repo,&cancel)
                     {
-                        let _=git.read(Query::Rescan(repo,true),Cancellation::default()).await;
+                        git.save_times(&repo,&cancel).await;
+                        if !cancel.canceled() {policy.saved_times(&repo.git_dir);}
                     }
                 });
         });
@@ -940,6 +956,11 @@ impl Drop for Service {
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_timeout(std::time::Duration::from_secs(2))
         }
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop_saving();
     }
 }
 pub struct Session {
@@ -1042,9 +1063,15 @@ impl Session {
             }
         }
     }
+    fn stop_saving(&self) {
+        if let Some(group) = &self.group {
+            group.stop_saving();
+        }
+    }
     pub fn reset(&mut self) {
         self.watch = None;
         self.checkout_lease = None;
+        self.stop_saving();
         self.group = None;
         self.diagnostics.reset();
         self.requests.reset()

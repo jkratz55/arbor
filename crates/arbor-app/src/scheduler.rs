@@ -2,7 +2,7 @@
 //! The storage lease remains the interprocess authority for mutations.
 use crate::{Cancellation, Query};
 use anyhow::{Result, bail};
-use arbor_domain::FileIdentity;
+use arbor_domain::{Checkout, FileIdentity};
 use std::{
     collections::HashMap,
     sync::{
@@ -16,6 +16,20 @@ pub(crate) struct Repository {
     readers: Arc<Semaphore>,
     writer: Arc<Semaphore>,
     changes: AtomicU64,
+    saving: Mutex<Saving>,
+}
+/// Saving file times in the background holds the writer permit. It must not
+/// start while a write is queued, and any write ends it.
+#[derive(Default)]
+struct Saving {
+    running: Option<Cancellation>,
+    queued_writes: usize,
+}
+struct Queued<'a>(&'a Repository);
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        self.0.saving().queued_writes -= 1;
+    }
 }
 impl Repository {
     fn new() -> Self {
@@ -23,12 +37,24 @@ impl Repository {
             readers: Arc::new(Semaphore::new(2)),
             writer: Arc::new(Semaphore::new(1)),
             changes: AtomicU64::new(0),
+            saving: Mutex::default(),
+        }
+    }
+    fn saving(&self) -> std::sync::MutexGuard<'_, Saving> {
+        self.saving.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    pub fn stop_saving(&self) {
+        if let Some(running) = &self.saving().running {
+            running.cancel();
         }
     }
     pub fn generation(&self) -> u64 {
         self.changes.load(Ordering::Acquire)
     }
     pub async fn write(self: &Arc<Self>, cancel: &Cancellation) -> Result<Writer> {
+        self.saving().queued_writes += 1;
+        let _queued = Queued(self);
+        self.stop_saving();
         let permit = take(self.writer.clone(), cancel).await?;
         Ok(Writer {
             repo: self.clone(),
@@ -45,6 +71,16 @@ impl Drop for Writer {
         // Reconcile siblings even after an uncertain result, cancellation, or
         // loss of the originating window, independently of filesystem hints.
         self.repo.changes.fetch_add(1, Ordering::Release);
+    }
+}
+
+pub(crate) struct SavingTimes {
+    repo: Arc<Repository>,
+    _permit: OwnedSemaphorePermit,
+}
+impl Drop for SavingTimes {
+    fn drop(&mut self) {
+        self.repo.saving().running = None;
     }
 }
 
@@ -75,15 +111,32 @@ impl Scheduler {
             .ok();
         (Query::Rescan(repo, idle.is_some()), idle)
     }
-    /// Once in ten minutes per checkout.
-    pub fn first_slow(&self, git_dir: &FileIdentity) -> bool {
-        let mut slow = self.slow.lock().unwrap_or_else(|p| p.into_inner());
-        slow.retain(|_, at| at.elapsed().as_secs() < 600);
-        let first = !slow.contains_key(git_dir);
-        if first {
-            slow.insert(git_dir.clone(), std::time::Instant::now());
+    /// Start saving file times after a slow status, unless that finished in
+    /// the last ten minutes or a write is running or waiting.
+    pub fn save_times(&self, repo: &Checkout, cancel: &Cancellation) -> Option<SavingTimes> {
+        {
+            let mut slow = self.slow.lock().unwrap_or_else(|p| p.into_inner());
+            slow.retain(|_, at| at.elapsed().as_secs() < 600);
+            if slow.contains_key(&repo.git_dir) {
+                return None;
+            }
         }
-        first
+        let group = self.group(&repo.common);
+        let mut saving = group.saving();
+        if saving.queued_writes > 0 {
+            return None;
+        }
+        let permit = group.writer.clone().try_acquire_owned().ok()?;
+        saving.running = Some(cancel.clone());
+        drop(saving);
+        Some(SavingTimes {
+            repo: group,
+            _permit: permit,
+        })
+    }
+    pub fn saved_times(&self, git_dir: &FileIdentity) {
+        let mut slow = self.slow.lock().unwrap_or_else(|p| p.into_inner());
+        slow.insert(git_dir.clone(), std::time::Instant::now());
     }
     pub fn group(&self, common: &FileIdentity) -> Arc<Repository> {
         let mut groups = self
@@ -221,6 +274,32 @@ mod tests {
         assert_eq!(s.global.available_permits(), 3);
         let one = s.read(&a, &c).await.unwrap();
         assert_eq!(one._repo.readers.available_permits(), 1);
+    }
+    #[tokio::test]
+    async fn saving_file_times_yields_to_every_write_and_is_repeated_until_done() {
+        let s = Scheduler::new();
+        let repo = Checkout {
+            root: id(1),
+            git_dir: id(2),
+            common: id(3),
+            bare: false,
+        };
+        let c = Cancellation::default();
+        let token = Cancellation::default();
+        let saving = s.save_times(&repo, &token).unwrap();
+        assert!(s.save_times(&repo, &c).is_none());
+        let group = s.group(&repo.common);
+        let write = tokio::spawn(async move { group.write(&Cancellation::default()).await });
+        timeout(Duration::from_secs(5), token.wait()).await.unwrap();
+        drop(saving);
+        let writer = write.await.unwrap().unwrap();
+        assert!(s.save_times(&repo, &c).is_none());
+        drop(writer);
+        // It was cut short, so it may try again. Once finished it rests.
+        drop(s.save_times(&repo, &c).unwrap());
+        s.saved_times(&repo.git_dir);
+        assert!(s.save_times(&repo, &c).is_none());
+        assert!(!c.canceled());
     }
     #[tokio::test]
     async fn queued_cancel_has_no_side_effect_and_siblings_receive_final_generation() {

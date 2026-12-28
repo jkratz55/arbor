@@ -213,6 +213,9 @@ impl Runner {
 }
 
 impl GitRead for Runner {
+    async fn save_times(&self, repo: &Checkout, cancel: &Cancellation) {
+        let _ = self.refresh_index(repo, cancel).await;
+    }
     async fn recorded_setup(
         &self,
         review: arbor_app::SetupReview,
@@ -839,25 +842,53 @@ impl Runner {
 }
 impl Runner {
     /// After a copy, a restored backup or a mass touch, Git compares every
-    /// file by content on each read until someone saves the new times. This is
-    /// what git status does by itself. Best effort: another Git may be running.
+    /// file by content on each read until someone saves the new times. An
+    /// ordinary git status does, and locks the index only while saving. It
+    /// leaves out what cannot be saved. Another Git may hold the lock.
     async fn refresh_index(&self, repo: &Checkout, cancel: &Cancellation) -> Result<()> {
         verify(repo)?;
         let dir = &repo.git_dir.canonical;
         if !repo.bare && dir.join("index").is_file() && !entry_present(&dir.join("index.lock"))? {
-            let _ = self
+            let mut git = self.stored_objects();
+            git.saves_times = true;
+            let _ = git
                 .run(
                     &repo.root.canonical,
-                    &["update-index", "-q", "--refresh", "--unmerged"],
+                    &[
+                        "status",
+                        "--porcelain",
+                        "--untracked-files=no",
+                        "--ignore-submodules=all",
+                        "-z",
+                    ],
                     &[],
                     cancel,
-                    runner::MIB,
-                    false,
+                    64 * runner::MIB,
+                    true,
                 )
                 .await;
         }
         ensure!(!cancel.canceled(), "Canceled");
         Ok(())
+    }
+
+    /// A hard reset removes Git's message for the stopped step. HEAD is then
+    /// still where the rebase itself last put it.
+    async fn step_undone(&self, repo: &Checkout, cancel: &Cancellation) -> bool {
+        let args = ["reflog", "show", "--format=%H%x00%gs", "-n", "100", "HEAD"];
+        let Ok(log) = self
+            .read(&repo.root.canonical, &[&args[..], &["--"]].concat(), cancel)
+            .await
+        else {
+            return false;
+        };
+        let mut rows = log.split(|b| *b == b'\n').filter_map(|row| {
+            let end = row.iter().position(|b| *b == 0)?;
+            Some((&row[..end], &row[end + 1..]))
+        });
+        let head = rows.clone().next().map(|(id, _)| id);
+        rows.find(|(_, text)| text.starts_with(b"rebase"))
+            .is_some_and(|(id, _)| Some(id) == head)
     }
 
     async fn collect_snapshot(
@@ -989,7 +1020,9 @@ impl Runner {
                 .and_then(|id| arbor_domain::Oid::parse(id.trim_ascii()));
         }
         let rebase_stop = if operation == arbor_domain::Operation::Rebase {
-            Some(status::rebase_stop(&repo, sequence_commit.as_ref())?)
+            let mut stop = status::rebase_stop(&repo, sequence_commit.as_ref())?;
+            stop.unfinished |= stop.blocked.is_none() && self.step_undone(&repo, cancel).await;
+            Some(stop)
         } else {
             None
         };

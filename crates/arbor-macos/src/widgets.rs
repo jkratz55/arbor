@@ -272,10 +272,6 @@ pub(super) fn mount_editor(
         code_size(),
         0.,
     )));
-    let rows = NSMutableParagraphStyle::new();
-    code_rows(&rows, 0);
-    text.setDefaultParagraphStyle(Some(&rows));
-    text.setBaseWritingDirection(NSWritingDirection::LeftToRight);
     text.setAccessibilityLabel(Some(&ns(description)));
     scroll.setDocumentView(Some(&text));
     text

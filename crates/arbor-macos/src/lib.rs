@@ -1270,7 +1270,7 @@ impl Window {
         if self.wait_for_draft(defer.then_some(drafts::Leave::Close)) {
             return false;
         }
-        self.resolver.as_mut().is_none_or(Resolver::can_leave)
+        self.leaves_plan() && self.resolver.as_mut().is_none_or(Resolver::can_leave)
     }
     fn retire_checkout_editors(&mut self) {
         self.work.compose.retire_fields();
@@ -1457,6 +1457,7 @@ impl Window {
     fn command(&mut self, tag: isize) {
         self.work.leave = None;
         self.work.held = None;
+        self.work.repeated = 0;
         if self.work.message.is_some() {
             return;
         }
@@ -1817,6 +1818,7 @@ impl Window {
                     }
                     if self.snapshot.as_ref() != Some(&now) {
                         p.stale = true;
+                        p.note = None;
                         p.selected = -2;
                         if let Some(s) = &self.snapshot {
                             // The rows still name what they did. Load the
@@ -1824,8 +1826,8 @@ impl Window {
                             p.update(s);
                             p.load_inventory(&mut self.session, s);
                         }
-                    } else if matches!(p.mode, Mode::Replay(..)) {
-                        p.selected = -2;
+                    } else if let Some(note) = p.note.take() {
+                        p.footer.setStringValue(&note);
                     }
                 }
                 Answer::PublicationTarget(check) => self.confirm_remote_check(*check),
@@ -2358,6 +2360,11 @@ impl Window {
                     && shown.limitation == patch.limitation
                 {
                     *shown = patch.clone();
+                    if let (Some(label), Some(s)) = (&self.work.file_info, &self.snapshot) {
+                        let info = ns(&file_info::description(s, &patch));
+                        label.setStringValue(&info);
+                        label.setToolTip(Some(&info));
+                    }
                 }
                 if let Some(detail) = &self.detail {
                     if self.work.patch.as_ref() != Some(&patch) {

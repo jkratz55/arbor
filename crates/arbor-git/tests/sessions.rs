@@ -1405,3 +1405,124 @@ fn reads_that_touch_git_files_do_not_start_another_refresh() {
     f.git(&["branch", "made-elsewhere"]);
     assert!(count(Duration::from_secs(2)) > 0);
 }
+
+fn opened(service: &Service, root: &std::path::Path) -> (Session, Arc<arbor_domain::Checkout>) {
+    let mut session = service.session(1);
+    session.request(Query::Inspect(root.to_owned()));
+    let (_, answer) = wait(|| session.poll());
+    let Answer::Opening(repo, _, lease, _) = answer.unwrap() else {
+        panic!()
+    };
+    session.watch(repo.clone(), lease);
+    (session, repo)
+}
+
+/// Checking one file takes three seconds while `slow` exists, and its saved
+/// file time is wrong, as after a restored backup.
+fn slow_checkout() -> Fixture {
+    let f = Fixture::new("sha1");
+    let filter = f.home().join("clean.sh");
+    fs::write(
+        &filter,
+        "#!/bin/sh\nif [ -e \"$HOME/slow\" ]; then\n: > \"$HOME/busy\"\nsleep 3\nrm -f \"$HOME/busy\"\nfi\ncat\n",
+    )
+    .unwrap();
+    fs::set_permissions(&filter, fs::Permissions::from_mode(0o755)).unwrap();
+    f.git(&["config", "filter.big.clean", filter.to_str().unwrap()]);
+    f.write(".gitattributes", "*.big filter=big\n");
+    f.write("asset.big", "contents\n");
+    f.write("note", "one\n");
+    f.git(&["add", "."]);
+    f.git(&["commit", "-m", "Base"]);
+    fs::File::options()
+        .write(true)
+        .open(f.root.join("asset.big"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(5000))
+        .unwrap();
+    fs::write(f.home().join("slow"), "").unwrap();
+    f
+}
+
+/// Someone commits in a terminal while Arbor is open and looks idle.
+#[test]
+fn a_slow_status_does_not_lock_the_index_for_others() {
+    let f = slow_checkout();
+    let store = Database::open(&f.home().join("store")).unwrap();
+    let service = Service::new(Runner::isolated(f.home()).unwrap(), store).unwrap();
+    let (mut session, repo) = opened(&service, &f.root);
+    status(&mut session, &repo);
+    f.write("note", "two\n");
+    sleep(Duration::from_millis(500));
+    assert!(!session.pending(Slot::Status));
+    let add = f.command().args(["add", "note"]).output().unwrap();
+    session.request(Query::Status(repo.clone()));
+    event(&mut session, Slot::Status).unwrap();
+    assert!(add.status.success(), "git add failed");
+}
+
+/// A linked worktree in a folder called lfs. Git names its metadata the same.
+#[test]
+fn a_worktree_with_a_reserved_name_still_refreshes() {
+    for name in ["ordinary", "lfs", "objects"] {
+        let f = Fixture::mixed("sha1");
+        let path = f.home().join("trees").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        f.git(&[
+            "worktree",
+            "add",
+            "-b",
+            "peer",
+            path.to_str().unwrap(),
+            "main",
+        ]);
+        let store = Database::open(&f.home().join("store")).unwrap();
+        let service = Service::new(Runner::isolated(f.home()).unwrap(), store).unwrap();
+        fs::write(path.join("README.md"), "edited\n").unwrap();
+        let (mut session, repo) = opened(&service, &path);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            if session.changed() {
+                session.request(Query::Status(repo.clone()));
+            }
+            let _ = session.poll();
+            sleep(Duration::from_millis(20));
+        }
+        f.git(&["-C", path.to_str().unwrap(), "add", "README.md"]);
+        let start = Instant::now();
+        let mut noticed = false;
+        while start.elapsed() < Duration::from_secs(5) && !noticed {
+            noticed = session.changed();
+            sleep(Duration::from_millis(20));
+        }
+        assert!(noticed, "{name}: git add went unnoticed");
+    }
+}
+
+/// Saving file times after a slow status holds off writes. Each one ends it.
+#[test]
+fn a_write_from_any_window_ends_the_hidden_refresh() {
+    let f = slow_checkout();
+    let store = Database::open(&f.home().join("store")).unwrap();
+    let service = Service::new(Runner::isolated(f.home()).unwrap(), store).unwrap();
+    let (mut first, repo) = opened(&service, &f.root);
+    let (mut second, _) = opened(&service, &f.root);
+    let s = status(&mut first, &repo);
+    // Status has ended, so this is the refresh that nobody asked for.
+    let start = Instant::now();
+    while !f.home().join("busy").exists() {
+        assert!(start.elapsed() < Duration::from_secs(5), "never started");
+        sleep(Duration::from_millis(10));
+    }
+    fs::remove_file(f.home().join("slow")).unwrap();
+    let start = Instant::now();
+    let branch = Action::Branch {
+        name: "quick".into(),
+        start: None,
+        switch: false,
+    };
+    second.request(Query::Write(Plan::new(s, branch)));
+    event(&mut second, Slot::Write).unwrap();
+    let took = start.elapsed();
+    assert!(took < Duration::from_millis(1800), "{took:?}");
+}

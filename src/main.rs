@@ -52,6 +52,10 @@ fn view_probe() {
         writeln!(text, "create refs/heads/topic-{i:02} {}", tip.trim()).unwrap();
         text
     });
+    let tree = format!("{}^{{tree}}", tip.trim());
+    let side = f.git(&["commit-tree", &tree, "-m", "side only"]);
+    let side = String::from_utf8(side).unwrap();
+    let rows = format!("{rows}create refs/heads/side {}\n", side.trim());
     std::fs::write(&refs, rows).unwrap();
     let status = f
         .command()
@@ -71,6 +75,17 @@ fn view_probe() {
             let mode = if on { 0o644 } else { 0o000 };
             let path = f.root.join("another");
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        } else if name == "many" {
+            for i in 0..3000 {
+                f.write(&format!("many/{i:04}"), "generated\n");
+            }
+        } else if name == "stage" {
+            f.git(&["add", "many"]);
+        } else if name == "drop side" {
+            f.git(&["branch", "-D", "side"]);
+        } else if name == "commit" {
+            let args = ["commit", "--allow-empty", "--only", "-m", "newer"];
+            f.git(&args);
         } else {
             f.write(name, "written by a build\n");
         }

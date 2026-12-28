@@ -178,6 +178,8 @@ use arbor_domain::{
 };
 pub(super) const PREVIOUS: isize = 100;
 pub(super) const NEXT: isize = 101;
+const RECHECKING: &str = "Rechecking the working file and index…";
+const CHECKING: &str = "Checking this conflict again. Your choices are kept.";
 const TAKE_LEFT: isize = 102;
 const TAKE_RIGHT: isize = 103;
 const BOTH: isize = 104;
@@ -510,7 +512,11 @@ impl Window {
         if let Some(r) = &mut self.resolver {
             r.failures = 0;
             r.recheck = None;
-            r.guide();
+            // Leave any other message in place, such as what to undo.
+            let shown = r.controls.status.stringValue().to_string();
+            if [RECHECKING, CHECKING].contains(&shown.as_str()) {
+                r.guide();
+            }
             if r.data != data || !r.still_applies(&s) {
                 r.outdated()
             } else if r.s != s {
@@ -691,9 +697,7 @@ impl Window {
                 self.session.invalidate(Slot::Status);
                 r.sync_buttons(true, false);
                 r.controls.result.setEditable(false);
-                r.controls
-                    .status
-                    .setStringValue(ns_string!("Rechecking the working file and index…"));
+                r.controls.status.setStringValue(&ns(RECHECKING));
                 self.session.request(Query::Write(Plan::new(
                     r.s.clone(),
                     Action::Resolve(r.data.clone(), value),
@@ -821,9 +825,7 @@ impl Window {
         } else if !r.stale {
             let delay = std::time::Duration::from_secs(if write { 0 } else { 2 });
             r.recheck = Some(std::time::Instant::now() + delay);
-            r.controls.status.setStringValue(ns_string!(
-                "Checking this conflict again. Your choices are kept."
-            ));
+            r.controls.status.setStringValue(&ns(CHECKING));
         }
         if write {
             r.controls.result.setEditable(true);

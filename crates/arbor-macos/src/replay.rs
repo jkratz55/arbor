@@ -67,6 +67,8 @@ impl Window {
         if tag == REFRESH {
             // Look again without giving up the plan. If Git changed, the panel
             // says so and stops offering to start it.
+            let note = p.footer.stringValue();
+            p.note.get_or_insert(note);
             self.rescan();
             return;
         }

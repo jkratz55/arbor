@@ -35,6 +35,10 @@ pub struct Workspace {
     pub back: Vec<Location>,
     pub trace_restore: Option<TraceLocation>,
     pub restore_history: Option<HistoryAnchor>,
+    /// Set while Back or Forward rebuilds the view.
+    pub(super) moving: bool,
+    /// Lookups repeated in a row because the snapshot kept changing.
+    pub(super) repeated: u8,
     /// A finished lookup waiting for the refresh that began meanwhile.
     pub(super) held: Option<Box<Answer>>,
     /// What the views on screen were built for.
@@ -152,8 +156,10 @@ impl Window {
     }
     fn rebuild_view(&mut self, s: Arc<Snapshot>) {
         self.dismiss();
-        self.work.restore_history = None;
-        let unavailable = self.work.unavailable_commit.take();
+        // Back and Forward bring their own commit.
+        let locating = self.work.restore_history.take().map(|target| target.id);
+        let unavailable = locating.or(self.work.unavailable_commit.take());
+        let unavailable = unavailable.filter(|_| !self.work.moving);
         self.work.parent = 0;
         self.prepare_compose(&s);
         self.session.invalidate(Slot::Detail);
@@ -757,6 +763,7 @@ impl Window {
             };
             if self.work.listed.as_ref() == Some(&listed) {
                 // The same commits. Most refreshes only follow a file edit.
+                // Select nothing while an older commit is still being located.
                 self.work.unavailable_commit = unavailable;
                 if let Some(more) = &self.work.more {
                     more.setEnabled(!self.work.finished)
@@ -1119,6 +1126,7 @@ impl Window {
                 return;
             }
             if found {
+                self.work.unavailable_commit = None;
                 self.work.selected_commit = Some(target.id);
                 self.work.parent = target.parent;
                 origin = target.origin;
@@ -1165,10 +1173,15 @@ impl Window {
         }
         self.filter_history();
         let Some(files) = &self.files else { return };
-        let row = |id: &Oid| {
-            let w = &self.work;
-            w.filtered.iter().position(|&i| &w.history_data[i].id == id)
-        };
+        let w = &self.work;
+        let index: std::collections::HashMap<_, _> = w
+            .filtered
+            .iter()
+            .enumerate()
+            .filter(|_| several.len() > 1 || origin.is_some())
+            .map(|(row, &i)| (&w.history_data[i].id, row))
+            .collect();
+        let row = |id: &Oid| index.get(id).copied();
         // The commit whose details were shown comes last, so it stays current.
         if several.len() > 1
             && let Some(rows) = several.iter().map(row).collect::<Option<Vec<_>>>()
@@ -1584,6 +1597,7 @@ impl Window {
                     self.session.invalidate(Slot::History);
                     self.work.cursor = 0;
                     self.work.finished = false;
+                    self.work.listed = None;
                     self.work.history_data.clear();
                     self.work.headers.clear();
                     self.work.clear_patch();

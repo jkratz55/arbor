@@ -451,9 +451,21 @@ impl Transaction<'_> {
     }
     /// An atomic fetch fails as a whole if two server branches would be one
     /// file here. Pick the ones to leave out, each with the branch kept.
-    async fn same_names(&self, p: &RemotePlan) -> Option<Vec<(String, String)>> {
+    async fn same_names(
+        &self,
+        p: &RemotePlan,
+        error: &anyhow::Error,
+    ) -> Option<Vec<(String, String)>> {
+        use crate::runner::{RefBlocked, RefTaken};
         let s = &self.plan.expected;
-        if self.token.canceled() || s.repo.common.canonical.join("reftable").is_dir() {
+        // Any other failure, such as a refused sign-in, must not contact the
+        // server a second time. For these two it has already answered. Git
+        // names packed and loose branches differently, so its text cannot tell
+        // whether letter case is the cause. The list of branches can.
+        if !(error.is::<RefBlocked>() || error.is::<RefTaken>())
+            || self.token.canceled()
+            || s.repo.common.canonical.join("reftable").is_dir()
+        {
             return None;
         }
         let ignores_case = self
@@ -483,15 +495,28 @@ impl Transaction<'_> {
                 std::str::from_utf8(name.strip_prefix(b"refs/heads/")?).ok()
             })
             .collect();
-        // Keep what this checkout already tracks.
+        // Keep the upstream first, then what this checkout already tracks.
+        let upstream = s
+            .status
+            .upstream
+            .as_deref()
+            .and_then(|name| std::str::from_utf8(name).ok())
+            .and_then(|name| name.strip_prefix(&p.remote)?.strip_prefix('/'));
         names.sort_by_key(|name| {
             let full = format!("{prefix}{name}");
-            !s.refs.iter().any(|r| r.name == full.as_bytes())
+            let current =
+                Some(*name) == upstream || (p.kind == Transfer::Pull && *name == p.target);
+            (!current, !s.refs.iter().any(|r| r.name == full.as_bytes()))
         });
         let skipped = overlapping(&names);
         (!skipped.is_empty()).then_some(skipped)
     }
     pub(super) async fn transfer(&mut self, p: &RemotePlan) -> Result<String> {
+        let mut left_out = String::new();
+        let summary = Box::pin(self.transfer_steps(p, &mut left_out)).await?;
+        Ok(format!("{summary}{left_out}"))
+    }
+    async fn transfer_steps(&mut self, p: &RemotePlan, left_out: &mut String) -> Result<String> {
         let s = &self.plan.expected;
         ensure!(
             &self
@@ -519,9 +544,9 @@ impl Transaction<'_> {
                     == p.url,
                 "Fetch URL changed. Review again."
             );
-            let skipped = match self.fetch(p, &[]).await {
-                Ok(()) => Vec::new(),
-                Err(error) => match self.same_names(p).await {
+            match self.fetch(p, &[]).await {
+                Ok(()) => {}
+                Err(error) => match self.same_names(p, &error).await {
                     Some(skipped) => {
                         ensure!(
                             p.kind == Transfer::Fetch
@@ -532,28 +557,26 @@ impl Transaction<'_> {
                         self.fetch(p, &skipped)
                             .await
                             .map_err(|error| self.blocked_fetch(p, error))?;
-                        skipped
+                        if let Some((name, kept)) = skipped.first() {
+                            let more = match skipped.len() {
+                                1 => String::new(),
+                                n => format!(" and {} more", n - 1),
+                            };
+                            *left_out = format!(
+                                ". Left out {name}{more}. This disk ignores letter case and already tracks {kept}."
+                            );
+                        }
                     }
                     None => return Err(self.blocked_fetch(p, error)),
                 },
-            };
+            }
             let now = self.current().await?;
             ensure!(
                 now.status.head == s.status.head && now.index == s.index,
                 "Checkout changed during fetch."
             );
             if p.kind == Transfer::Fetch {
-                return Ok(match skipped.first() {
-                    None => format!("Fetched {}", p.remote),
-                    Some((name, kept)) => format!(
-                        "Fetched {}, except {name}{}. This disk ignores letter case and already tracks {kept}.",
-                        p.remote,
-                        match skipped.len() {
-                            1 => String::new(),
-                            n => format!(" and {} more", n - 1),
-                        }
-                    ),
-                });
+                return Ok(format!("Fetched {}", p.remote));
             }
             let old = s
                 .status

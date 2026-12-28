@@ -167,19 +167,25 @@ pub(super) fn vacant(repo: &Checkout, path: &RepoPath) -> Result<bool> {
     }
 }
 
-/// Also when a file or link now stands where a parent folder was.
-pub(super) fn absent(repo: &Checkout, path: &RepoPath) -> Result<bool> {
-    match vacant(repo, path) {
-        Err(e)
-            if matches!(
-                e.downcast_ref::<rustix::io::Errno>(),
-                Some(&(rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP))
-            ) =>
+/// The file or link that now stands where a parent folder of `path` was. The
+/// path itself is then gone, but Git replaces whatever took its folder's name.
+pub(super) fn blocker(repo: &Checkout, path: &RepoPath) -> Result<Option<RepoPath>> {
+    let bytes = path.bytes();
+    for (end, _) in bytes.iter().enumerate().filter(|(_, b)| **b == b'/') {
+        let parent = &bytes[..end];
+        match repo
+            .root
+            .canonical
+            .join(OsStr::from_bytes(parent))
+            .symlink_metadata()
         {
-            Ok(true)
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Ok(Some(RepoPath::new(parent).context("Invalid parent path.")?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
         }
-        result => result,
     }
+    Ok(None)
 }
 
 pub(crate) fn entry_identity(repo: &Checkout, path: &RepoPath) -> Result<Option<(unix::Dev, u64)>> {

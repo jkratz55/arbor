@@ -71,6 +71,7 @@ pub(super) struct Listed {
 /// Everything a rebuild would lose. Rows are kept by name, never by number.
 pub(super) struct KeptView {
     same: bool,
+    review: bool,
     focus: Option<Pane>,
     sidebar: Option<NSPoint>,
     rows: Vec<(Side, arbor_domain::RepoPath)>,
@@ -81,16 +82,23 @@ pub(super) struct KeptView {
 }
 struct Find {
     after: bool,
-    /// The text in the bar while it has the keyboard.
-    typing: Option<Retained<NSString>>,
+    /// The text in the bar and its selection while it has the keyboard.
+    typing: Option<(Retained<NSString>, NSRange)>,
 }
 
 /// The last one becomes the current row.
 pub(super) fn select_rows(table: &NSTableView, rows: &[usize]) {
-    for (n, row) in rows.iter().enumerate() {
-        let row = objc2_foundation::NSIndexSet::indexSetWithIndex(*row);
-        table.selectRowIndexes_byExtendingSelection(&row, n > 0);
+    use objc2_foundation::{NSIndexSet, NSMutableIndexSet};
+    let Some((current, others)) = rows.split_last() else {
+        return;
+    };
+    let set = NSMutableIndexSet::indexSet();
+    for row in others {
+        set.addIndex(*row);
     }
+    // AppKit reports the row added last as the selected one.
+    table.selectRowIndexes_byExtendingSelection(&set, false);
+    table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(*current), true);
 }
 fn selected_rows(table: &NSTableView) -> Vec<usize> {
     let set = table.selectedRowIndexes();
@@ -219,7 +227,9 @@ impl Window {
             scope: w.scope.clone(),
         };
         let shown = w.shown.as_ref();
-        let same = self.panel.is_none()
+        // Back and Forward bring their own place for everything.
+        let same = !w.moving
+            && self.panel.is_none()
             && shown.is_some_and(|shown| {
                 (shown.history, shown.review) == (now.history, now.review)
                     && (!now.history || shown.scope == now.scope)
@@ -228,11 +238,13 @@ impl Window {
             let change = w.rows.get(i)?.as_ref()?;
             Some((change.side, change.path.clone()))
         };
-        // Back and Forward name another file or commit before they rebuild.
+        // A command can name another file before it rebuilds. Review never
+        // does. It shows every staged file and only scrolls between them.
         let files = self.files.as_ref().filter(|list| {
             same && !w.history
-                && w.current.as_ref().map(|c| (c.side, c.path.clone()))
-                    == change(list.table.selectedRow() as usize)
+                && (w.review
+                    || w.current.as_ref().map(|c| (c.side, c.path.clone()))
+                        == change(list.table.selectedRow() as usize))
         });
         let find = |view: &NSTextView| {
             view.enclosingScrollView()
@@ -240,13 +252,19 @@ impl Window {
         };
         KeptView {
             same,
+            review: w.review,
             // After a commit the list, not the emptied summary, takes over.
             // Someone writing a message keeps the keyboard even if Review
             // closes because the index changed.
             focus: self.active_pane().filter(|pane| {
                 !w.focus_edits && (same || matches!(pane, Pane::Summary(..) | Pane::Body(..)))
             }),
-            sidebar: w.refs.as_ref().map(|refs| refs.table.visibleRect().origin),
+            // Another scope scrolls to its own branch.
+            sidebar: w
+                .refs
+                .as_ref()
+                .filter(|_| shown.is_some_and(|shown| shown.scope == now.scope))
+                .map(|refs| refs.table.visibleRect().origin),
             rows: files.map_or_else(Vec::new, |list| {
                 selected_rows(&list.table)
                     .into_iter()
@@ -254,7 +272,15 @@ impl Window {
                     .collect()
             }),
             port: files.and_then(|list| Viewport::capture(&list.table, change)),
-            history: same.then(|| self.history_anchor()).flatten(),
+            // A command that chose another commit wants that one, not the row.
+            history: same
+                .then(|| self.history_anchor())
+                .flatten()
+                .filter(|anchor| {
+                    w.restore_history.is_some()
+                        || w.unavailable_commit.is_some()
+                        || w.selected_commit.as_ref() == Some(&anchor.id)
+                }),
             // A command that changes the layout has already noted the line to
             // return to, and a place may still wait for its diff to load.
             diff: same
@@ -269,10 +295,10 @@ impl Window {
                     typing: self
                         .window
                         .firstResponder()
-                        .filter(|_| self.active_pane().is_none())
+                        .filter(|_| self.active_pane().is_none() && self.palette.is_none())
                         .and_then(|v| v.downcast::<NSTextView>().ok())
                         .filter(|v| v.isFieldEditor())
-                        .map(|v| v.string()),
+                        .map(|v| (v.string(), NSTextInputClient::selectedRange(&*v))),
                 }),
         }
     }
@@ -283,7 +309,10 @@ impl Window {
             review: self.work.review,
             scope: self.work.scope.clone(),
         });
-        if let (Some(at), Some(refs)) = (kept.sidebar, &self.work.refs) {
+        // A view that selects a branch of its own has already scrolled to it.
+        if let (Some(at), Some(refs)) = (kept.sidebar, &self.work.refs)
+            && (kept.same || refs.table.selectedRow() < 0)
+        {
             refs.table.scrollPoint(at);
         }
         if !kept.same {
@@ -295,16 +324,20 @@ impl Window {
                 self.seek_history(Some(anchor));
             }
         } else if let Some(list) = &self.files {
-            let row = |key: &(Side, arbor_domain::RepoPath)| {
-                self.work.rows.iter().position(|row| {
-                    row.as_ref()
-                        .is_some_and(|c| (c.side, &c.path) == (key.0, &key.1))
-                })
-            };
+            let index: std::collections::HashMap<_, _> = self
+                .work
+                .rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, row)| row.as_ref().map(|c| ((c.side, &c.path), i)))
+                .collect();
+            let row = |key: &(Side, arbor_domain::RepoPath)| index.get(&(key.0, &key.1)).copied();
             let rows: Vec<_> = kept.rows.iter().filter_map(row).collect();
             // Only if the current file is still listed. Otherwise the rebuilt
             // list has already chosen another one.
-            if rows.len() > 1 && kept.rows.last().and_then(row) == rows.last().copied() {
+            if (rows.len() > 1 || kept.review)
+                && kept.rows.last().and_then(row) == rows.last().copied()
+            {
                 select_rows(&list.table, &rows);
             }
             if let Some(port) = &kept.port
@@ -332,7 +365,7 @@ impl Window {
             self.detail.as_ref()
         };
         let Some(view) = view else { return };
-        if let Some(text) = find.typing.as_ref().filter(|text| text.length() > 0) {
+        if let Some((text, _)) = find.typing.as_ref().filter(|(text, _)| text.length() > 0) {
             // The bar starts with the text that apps share for searching.
             // SAFETY: AppKit provides both constants.
             let (name, kind) = unsafe { (NSPasteboardNameFind, NSPasteboardTypeString) };
@@ -345,15 +378,21 @@ impl Window {
         item.setTag(NSTextFinderAction::ShowFindInterface.0);
         // SAFETY: NSMenuItem responds to tag and identifies the standard Find command.
         unsafe { view.performFindPanelAction(Some(&item)) };
+        let Some((_, range)) = find.typing else {
+            // It was only open. The command palette, for one, had the keyboard.
+            self.window.makeFirstResponder(None);
+            return;
+        };
         // Showing the bar selects its text. The next key would replace it.
-        if find.typing.is_some()
-            && let Some(field) = self
-                .window
-                .firstResponder()
-                .and_then(|v| v.downcast::<NSTextView>().ok())
-                .filter(|v| v.isFieldEditor())
+        if let Some(field) = self
+            .window
+            .firstResponder()
+            .and_then(|v| v.downcast::<NSTextView>().ok())
+            .filter(|v| v.isFieldEditor())
         {
-            field.setSelectedRange(NSRange::new(field.string().length(), 0));
+            let length = field.string().length();
+            let start = range.location.min(length);
+            field.setSelectedRange(NSRange::new(start, range.length.min(length - start)));
         }
     }
 
@@ -418,7 +457,9 @@ impl Window {
         if expired {
             w.review_required |= s.status.changes.iter().any(|c| c.side == Side::Staged);
         }
+        self.work.moving = true;
         self.show_changes(s);
+        self.work.moving = false;
         if self.files.is_none() {
             return;
         }
@@ -476,6 +517,8 @@ impl Window {
     /// Redraw for a newer snapshot without moving the reader or the keyboard.
     /// Builds and editors can change the checkout every second.
     pub(super) fn show_update(&mut self, s: Arc<Snapshot>) {
+        // A click since the last tick counts.
+        self.selection_changed();
         self.show_changes(s);
         if !self.work.history {
             self.selection_changed();

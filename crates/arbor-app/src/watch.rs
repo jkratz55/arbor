@@ -2,6 +2,7 @@ use crate::Cancellation;
 use arbor_domain::Checkout;
 use notify::{EventKind, RecursiveMode, Watcher};
 use std::{
+    ffi::OsStr,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -62,22 +63,38 @@ fn noise(path: &Path, git_dirs: &[PathBuf]) -> bool {
     let Some(inside) = git_dirs.iter().find_map(|dir| path.strip_prefix(dir).ok()) else {
         return false;
     };
-    let own = |name: &std::ffi::OsStr| {
+    let own = |name: &OsStr| {
         let name = name.as_encoded_bytes();
         matches!(
             name,
             b"objects" | b"lfs" | b"fsmonitor--daemon" | b"fsmonitor--daemon.ipc"
         ) || name.starts_with(b"sharedindex")
     };
+    let Some(dir) = git_dirs.iter().find(|dir| path.starts_with(dir)) else {
+        return false;
+    };
+    // Linked worktrees and submodules repeat the layout below their own name,
+    // which may be any of these words. A submodule name can have several
+    // parts, so its folder is the first one that holds a HEAD.
+    let mut dir = dir.clone();
     let mut names = inside.components().map(|part| part.as_os_str());
-    match names.next() {
-        // Submodules and linked worktrees repeat the layout under a name of
-        // any depth. A branch may be called objects, so stop at its folder.
-        Some(first) if first == "modules" || first == "worktrees" => names
-            .take_while(|name| *name != "refs" && *name != "logs")
-            .any(own),
-        Some(first) => own(first),
-        None => false,
+    loop {
+        let Some(name) = names.next() else {
+            return false;
+        };
+        if name != "modules" && name != "worktrees" {
+            return own(name);
+        }
+        dir.push(name);
+        loop {
+            let Some(part) = names.next() else {
+                return false;
+            };
+            dir.push(part);
+            if name == "worktrees" || dir.join("HEAD").is_file() {
+                break;
+            }
+        }
     }
 }
 
@@ -220,30 +237,46 @@ mod tests {
     use super::*;
     #[test]
     fn only_files_that_reads_touch_are_ignored() {
-        let dirs = [PathBuf::from("/r/.git"), PathBuf::from("/r/.git")];
+        let root = std::env::temp_dir().join(format!("arbor-noise-{}", std::process::id()));
+        let git = root.join(".git");
+        for module in ["a/b", "third_party/objects", "a/b/modules/lfs"] {
+            let dir = git.join("modules").join(module);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("HEAD"), "").unwrap();
+        }
+        let dirs = [git.clone(), git.clone()];
+        let noise = |path: &str| noise(&root.join(path), &dirs);
         for path in [
-            "/r/.git/sharedindex.0a1b",
-            "/r/.git/sharedindex_Xy12",
-            "/r/.git/lfs/tmp",
-            "/r/.git/objects/0a/1b",
-            "/r/.git/fsmonitor--daemon/cookies/1-2",
-            "/r/.git/modules/a/b/lfs/tmp",
-            "/r/.git/worktrees/w/sharedindex.0a",
+            ".git/sharedindex.0a1b",
+            ".git/sharedindex_Xy12",
+            ".git/lfs/tmp",
+            ".git/objects/0a/1b",
+            ".git/fsmonitor--daemon/cookies/1-2",
+            ".git/modules/a/b/lfs/tmp",
+            ".git/modules/third_party/objects/objects/0a",
+            ".git/modules/a/b/modules/lfs/lfs/tmp",
+            ".git/worktrees/w/sharedindex.0a",
+            ".git/worktrees/lfs/lfs/tmp",
         ] {
-            assert!(noise(Path::new(path), &dirs), "{path}");
+            assert!(noise(path), "{path}");
         }
         for path in [
-            "/r/.git",
-            "/r/.git/index",
-            "/r/.git/HEAD.lock",
-            "/r/.git/refs/heads/objects/one",
-            "/r/.git/modules/a/refs/heads/lfs/x",
-            "/r/.git/modules/a/index",
-            "/r/objects/file",
-            "/r/lfs/tmp",
+            ".git",
+            ".git/index",
+            ".git/HEAD.lock",
+            ".git/refs/heads/objects/one",
+            ".git/modules/a/b/refs/heads/lfs/x",
+            ".git/modules/a/b/index",
+            ".git/modules/third_party/objects/HEAD",
+            ".git/modules/a/b/modules/lfs/index",
+            ".git/worktrees/lfs/index",
+            ".git/worktrees/objects/HEAD",
+            "objects/file",
+            "lfs/tmp",
         ] {
-            assert!(!noise(Path::new(path), &dirs), "{path}");
+            assert!(!noise(path), "{path}");
         }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

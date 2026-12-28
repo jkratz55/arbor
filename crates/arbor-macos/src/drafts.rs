@@ -48,7 +48,8 @@ impl Window {
 
     pub(super) fn request_library(&mut self) {
         self.save_message();
-        if !self.wait_for_draft(Some(Leave::Library)) {
+        // This may resume here once a draft is saved. Ask only then.
+        if !self.wait_for_draft(Some(Leave::Library)) && self.leaves_plan() {
             self.library();
             self.session.request(Query::Probe);
         }
