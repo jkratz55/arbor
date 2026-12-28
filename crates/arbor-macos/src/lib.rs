@@ -661,11 +661,7 @@ impl Delegate {
             {
                 return;
             }
-            assert!(
-                w.snapshot
-                    .as_ref()
-                    .is_some_and(|s| s.status.changes.is_empty())
-            );
+            assert!(w.snapshot.as_ref().is_some_and(|s| s.status.clean()));
             assert!(w.persisted);
             let other = w.window.clone();
             if n == 233 {
@@ -1122,6 +1118,8 @@ struct Window {
     persisted: bool,
     speech: accessibility::Speech,
     stale_banner: Option<Retained<NSView>>,
+    /// Controls disabled below the banner, with their button color.
+    frozen: Vec<(Retained<NSControl>, Option<Retained<NSColor>>)>,
     restoring: Option<PathBuf>,
     opening_bookmark: Option<PathBuf>,
     relocating: Option<PathBuf>,
@@ -1189,6 +1187,7 @@ impl Window {
             persisted: false,
             speech: Default::default(),
             stale_banner: None,
+            frozen: Vec::new(),
             restoring: None,
             opening_bookmark: None,
             relocating: None,
@@ -1761,9 +1760,18 @@ impl Window {
         if let Answer::Status(snapshot) = &answer {
             self.announce_index(snapshot);
         }
-        if matches!(answer, Answer::Status(..)) && self.stale_banner.take().is_some() {
-            self.panel = None;
-            self.snapshot = None;
+        if matches!(answer, Answer::Status(..))
+            && let Some(banner) = self.stale_banner.take()
+        {
+            if self.panel.is_some() && self.snapshot.is_some() {
+                // A short lock or a busy moment must not cost an edited plan.
+                // The comparison below still marks it stale if Git changed.
+                banner.removeFromSuperview();
+                self.thaw();
+            } else {
+                self.panel = None;
+                self.snapshot = None;
+            }
         }
         if let Some(p) = &mut self.panel {
             match answer {
@@ -1843,16 +1851,18 @@ impl Window {
         if self.resolver.is_some() {
             match answer {
                 Answer::Status(now) => {
-                    if let Some(r) = &self.resolver
-                        && self.snapshot.as_ref() == Some(&now)
-                    {
-                        self.session.request(Query::Conflict(now, r.change()));
-                    } else {
-                        self.resolver_error(arbor_app::Slot::Inventory, "Repository changed.");
+                    if let Some(r) = &mut self.resolver {
+                        if r.still_applies(&now) {
+                            self.session.request(Query::Conflict(now, r.change()));
+                        } else {
+                            r.outdated();
+                        }
                     }
                 }
                 Answer::WholeConflict(..) => {
-                    self.resolver_error(arbor_app::Slot::Inventory, "Stage data changed.");
+                    if let Some(r) = &mut self.resolver {
+                        r.outdated();
+                    }
                 }
                 Answer::Conflict(s, data) => self.resolve_dialog(s, data),
                 Answer::Written(receipt) if receipt.verified => {
@@ -2147,7 +2157,7 @@ impl Window {
                 }
                 inspect_patch(&patch)
             }
-            Answer::WholeConflict(s, file) => self.resolve_file(s, file),
+            Answer::WholeConflict(s, file, reason) => self.resolve_file(s, file, &reason),
             Answer::Conflict(s, data) => self.resolve_dialog(s, data),
             Answer::TreeInfo(..) | Answer::ModuleInfo(..) | Answer::ReviewedStashApply(..) => {}
             Answer::Trees(data) => self.trees(data),
@@ -2329,7 +2339,7 @@ impl Window {
                                 .lines()
                                 .filter(|line| line.starts_with("diff --git "))
                                 .count();
-                            let stats = if patch.raw.is_empty() && patch.limitation.is_some() {
+                            let stats = if patch.limitation.is_some() {
                                 "Limited preview".to_owned()
                             } else {
                                 format!(
@@ -2504,7 +2514,7 @@ impl Window {
                         .restore_history
                         .clone()
                         .or_else(|| self.history_anchor());
-                    self.show_changes(snapshot);
+                    self.show_update(snapshot);
                     self.work.restore_history = anchor;
                 }
                 self.remember_branch();
@@ -2699,6 +2709,13 @@ impl Window {
                         && let Some(stop) = e.downcast_ref::<arbor_app::operations::PushStop>()
                     {
                         self.push_stopped(stop);
+                        continue;
+                    }
+                    if matches!(slot, arbor_app::Slot::Inventory | arbor_app::Slot::Write)
+                        && let Some(stale) =
+                            e.downcast_ref::<arbor_app::operations::StaleTracking>()
+                    {
+                        self.tracking_stopped(stale);
                         continue;
                     }
                     if matches!(slot, arbor_app::Slot::Inventory | arbor_app::Slot::Write)

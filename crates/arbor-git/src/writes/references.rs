@@ -219,6 +219,42 @@ impl Transaction<'_> {
                     "Verify the deleted tag in Git."
                 );
             }
+            Untrack {
+                remote,
+                branch,
+                tip,
+            } => {
+                let full = format!("refs/remotes/{remote}/{branch}");
+                ensure!(
+                    has(&full, tip),
+                    "The tracking branch changed. Fetch and review again."
+                );
+                let url = self
+                    .git
+                    .transport_url(s, remote, false, &self.token)
+                    .await?;
+                let served = format!("refs/heads/{branch}");
+                ensure!(
+                    self.git
+                        .remote_id(self.root(), &url, &served, &self.token)
+                        .await?
+                        .is_none(),
+                    "{remote} still has this branch. Fetch to update the tracking branch instead."
+                );
+                self.protect_tip(tip).await?;
+                self.ready().await?;
+                self.run(&["update-ref", "--no-deref", "-d", &full, tip.full()], &[])
+                    .await?;
+                ensure!(
+                    !self
+                        .current()
+                        .await?
+                        .refs
+                        .iter()
+                        .any(|r| r.name == full.as_bytes()),
+                    "Verify the deleted tracking branch in Git."
+                );
+            }
             RemoteAdd(name, url) => {
                 ensure!(remote_name(name), "Invalid remote name.");
                 endpoint(url, self.git.isolated)?;
@@ -445,13 +481,15 @@ impl Transaction<'_> {
         );
         if checkout {
             ensure!(
-                s.status.changes.is_empty()
+                s.status.clean()
                     && !s
                         .refs
                         .iter()
                         .any(|r| r.name == format!("refs/heads/{local}").as_bytes()),
                 "Choose a new local name and clean checkout."
             );
+            let current = s.status.head.as_ref().and_then(Head::oid);
+            self.git.check_blobs(s, current, tip, &self.token).await?;
             self.ready().await?;
             self.run(
                 &[

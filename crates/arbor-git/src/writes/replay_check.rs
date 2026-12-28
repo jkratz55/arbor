@@ -220,6 +220,36 @@ impl Transaction<'_> {
         Ok(Some(plan))
     }
 
+    /// The approved text of a stopped pick, byte for byte.
+    pub(super) async fn replay_message(
+        &self,
+        plan: &Replay,
+        source: &Oid,
+    ) -> Result<tempfile::TempDir> {
+        let row = plan
+            .rows
+            .iter()
+            .find(|row| &row.source == source)
+            .context("The stopped commit is not in the approved plan.")?;
+        let raw = self
+            .read(&[
+                "log",
+                "--no-show-signature",
+                "--max-count=1",
+                "-z",
+                "--format=%B",
+                source.full(),
+            ])
+            .await?;
+        let message = std::str::from_utf8(raw.strip_suffix(&[0]).unwrap_or(&raw))
+            .context("Use Git for non-UTF-8 messages.")?;
+        ensure!(
+            message_check(message.as_bytes()) == row.message_check,
+            "The stopped commit's message differs from the approved plan. Finish in Git or abort."
+        );
+        crate::editor::prepare_message(source, message)
+    }
+
     async fn observed(&self, base: &Oid, tip: &Oid) -> Result<Vec<Observed>> {
         if base == tip {
             return Ok(Vec::new());
@@ -275,7 +305,7 @@ impl Transaction<'_> {
             bail!("Rebase ended without an attached branch. Inspect History.")
         };
         ensure!(
-            branch == &plan.branch && s.operation == Operation::Idle && s.status.changes.is_empty(),
+            branch == &plan.branch && s.operation == Operation::Idle && s.status.clean(),
             "Branch or checkout differs after rebase. Inspect History and Changes."
         );
         let summary = if aborted {

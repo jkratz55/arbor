@@ -362,7 +362,12 @@ pub enum Answer {
     Remotes(Arc<Snapshot>, operations::Transfer, Vec<String>),
     Prepared(Arc<Snapshot>, operations::RemotePlan),
     Preview(Arc<Patch>),
-    WholeConflict(Arc<Snapshot>, Arc<arbor_domain::conflict::WholeConflict>),
+    /// The last field explains why separate regions cannot be edited.
+    WholeConflict(
+        Arc<Snapshot>,
+        Arc<arbor_domain::conflict::WholeConflict>,
+        String,
+    ),
     Conflict(Arc<Snapshot>, Arc<arbor_domain::conflict::Conflict>),
     TreeInfo(
         operations::Tree,
@@ -770,7 +775,7 @@ impl Service {
                                     }
                                 })
                             {
-                                let issue=if !tree.primary && !tree.locked && current!=data.repo && data.operation==arbor_domain::Operation::Idle && data.status.changes.is_empty() {
+                                let issue=if !tree.primary && !tree.locked && current!=data.repo && data.operation==arbor_domain::Operation::Idle && data.status.clean() {
                                     git.removal_issue(&data,&cancel).await
                                 } else {None};
                                 return Ok(Answer::TreeInfo(tree, Some(data),issue));
@@ -992,7 +997,11 @@ impl Session {
     }
     pub fn invalidate(&mut self, slot: Slot) {
         if let Some((_, token)) = self.requests.current.remove(&slot) {
-            token.cancel()
+            token.cancel();
+            if slot == Slot::Status {
+                // This read already consumed the change that started it.
+                self.activated();
+            }
         }
     }
     pub fn reset(&mut self) {

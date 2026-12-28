@@ -547,7 +547,8 @@ pub trait Journal {
         check: &PublicationCheck,
         tip: Option<Oid>,
     ) -> Result<RemoteObservation>;
-    fn publication_candidates(&self, repo: &arbor_domain::Checkout) -> Result<Vec<Oid>>;
+    /// Every tip that may have reached a server, with its latest attempt.
+    fn publication_candidates(&self, repo: &arbor_domain::Checkout) -> Result<Vec<(Oid, i64)>>;
     fn archives(&self, repo: &arbor_domain::Checkout) -> Result<Vec<Archive>>;
     fn allow_copies(&self, update: Option<bool>) -> Result<bool>;
     fn remove_copy(&self, repo: &arbor_domain::Checkout, archive: &Archive) -> Result<()>;
@@ -738,6 +739,35 @@ impl std::fmt::Display for PushStop {
     }
 }
 impl std::error::Error for PushStop {}
+
+/// A local tracking branch may have outlived its branch on the server. Git
+/// then refuses names that collide with it, and Publish cannot start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleTracking {
+    pub repo: Arc<arbor_domain::Checkout>,
+    pub remote: String,
+    pub branch: String,
+    pub tip: Oid,
+    pub stopped_fetch: bool,
+}
+impl std::fmt::Display for StaleTracking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = arbor_domain::display_bytes(self.branch.as_bytes());
+        let remote = &self.remote;
+        if self.stopped_fetch {
+            write!(
+                f,
+                "Nothing was fetched. The local tracking branch {remote}/{name} blocks a new branch on {remote}. If {name} no longer exists there, delete the tracking branch and fetch again."
+            )
+        } else {
+            write!(
+                f,
+                "{remote}/{name} already has a local tracking branch. Fetch if the server still has it. If it was deleted there, delete the tracking branch and publish again."
+            )
+        }
+    }
+}
+impl std::error::Error for StaleTracking {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferCommit {
@@ -973,6 +1003,12 @@ pub enum ReferenceEdit {
     Delete(Box<BranchReview>),
     Tag(String, Oid, Option<String>),
     Untag(String, Oid),
+    /// Local only. The worker first confirms that the server lacks the branch.
+    Untrack {
+        remote: String,
+        branch: String,
+        tip: Oid,
+    },
     RemoteAdd(String, String),
     RemoteRename(Remote, String),
     RemoteSet(Remote, String),
@@ -986,6 +1022,7 @@ impl ReferenceEdit {
             Self::Delete(..) => "Delete branch",
             Self::Tag(..) => "Create tag",
             Self::Untag(..) => "Delete tag",
+            Self::Untrack { .. } => "Delete tracking branch",
             Self::RemoteAdd(..) => "Add remote",
             Self::RemoteRename(..) => "Rename remote",
             Self::RemoteSet(..) => "Edit fetch URL",

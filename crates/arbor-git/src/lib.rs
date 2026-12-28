@@ -137,6 +137,16 @@ pub fn verify(repo: &Checkout) -> Result<()> {
     Ok(())
 }
 
+/// Git leaves a format placeholder as it is, or prints nothing, for a commit
+/// whose date it cannot represent.
+fn date(value: &[u8]) -> String {
+    if value.is_empty() || value.starts_with(b"%") {
+        "Invalid date".into()
+    } else {
+        arbor_domain::display_bytes(value)
+    }
+}
+
 impl Runner {
     async fn commit_info(
         &self,
@@ -178,9 +188,9 @@ impl Runner {
             .map(|field| arbor_domain::Oid::parse(field).context("Invalid parent ID"))
             .collect::<Result<Vec<_>>>()?;
         let author = arbor_domain::display_bytes(next()?);
-        let authored = arbor_domain::display_bytes(next()?);
+        let authored = date(next()?);
         let committer = arbor_domain::display_bytes(next()?);
-        let committed = arbor_domain::display_bytes(next()?);
+        let committed = date(next()?);
         let message = next()?
             .split(|b| *b == b'\n')
             .map(arbor_domain::display_bytes)
@@ -636,7 +646,9 @@ impl Runner {
                     })?;
                 match self.text_conflict(&s, &file, &cancel).await {
                     Ok(conflict) => Ok(Answer::Conflict(s, Arc::new(conflict))),
-                    Err(_) if !cancel.canceled() => Ok(Answer::WholeConflict(s, Arc::new(file))),
+                    Err(reason) if !cancel.canceled() => {
+                        Ok(Answer::WholeConflict(s, Arc::new(file), reason.to_string()))
+                    }
                     Err(e) => Err(e),
                 }
             }

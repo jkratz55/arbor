@@ -36,6 +36,22 @@ pub(super) fn install(command: &mut Command, leases: &[Arc<Lease>]) -> std::io::
     Ok(())
 }
 
+/// A launcher such as nohup leaves SIGINT ignored, and exec preserves that. A
+/// hook could then neither see nor trap the first request to stop a write.
+pub(super) fn accept_interrupt(command: &mut Command) {
+    use nix::sys::signal::{SigHandler, Signal, signal};
+    // SAFETY: runs only in the forked child. signal is async-signal-safe and
+    // restores a default action, with no handler, allocation or locking.
+    #[expect(unsafe_code, reason = "Only change the child’s signal disposition")]
+    unsafe {
+        command.pre_exec(|| {
+            signal(Signal::SIGINT, SigHandler::SigDfl)
+                .map(drop)
+                .map_err(Into::into)
+        });
+    }
+}
+
 /// Dropping a write future can abandon a live process before wait returns.
 /// An explicit unlock would also release the child's inherited lock.
 pub(super) struct InFlight<'a>(pub(super) &'a [Arc<Lease>]);

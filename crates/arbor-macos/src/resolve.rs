@@ -161,16 +161,14 @@ impl Window {
 
 mod layout;
 mod whole;
-fn markers_ok(value: &str) -> bool {
-    !value.lines().any(|l| {
-        ["<<<<<<<", "=======", ">>>>>>>", "|||||||"]
-            .iter()
-            .any(|m| l.starts_with(m))
-    }) || ask(
-        "Conflict markers remain",
-        "Confirm these marker-like lines belong in the file.",
-        &["Cancel", "Keep Markers"],
-    ) == 1
+fn markers_ok(value: &[u8], size: usize) -> bool {
+    !arbor_domain::conflict::has_markers(value, size)
+        && !arbor_domain::conflict::has_markers(value, 7)
+        || ask(
+            "Conflict markers remain",
+            "Confirm these marker-like lines belong in the file.",
+            &["Cancel", "Keep Markers"],
+        ) == 1
 }
 use arbor_app::Slot;
 use arbor_domain::{
@@ -238,8 +236,30 @@ pub struct Resolver {
     reviewing: bool,
     touched: bool,
     pub(super) stale: bool,
+    /// Check again after a failed read instead of giving up the draft.
+    recheck: Option<std::time::Instant>,
+    failures: u8,
 }
 impl Resolver {
+    /// Edits elsewhere in the checkout cannot affect this conflict. Compare
+    /// everything that could, then load its stages and disk file again.
+    pub(super) fn still_applies(&self, now: &Snapshot) -> bool {
+        let conflicts = |s: &Snapshot| -> Vec<arbor_domain::Change> {
+            s.status
+                .changes
+                .iter()
+                .filter(|c| c.side == Side::Conflict)
+                .cloned()
+                .collect()
+        };
+        let old = &self.s;
+        !self.stale
+            && now.repo == old.repo
+            && now.operation == old.operation
+            && now.status.head == old.status.head
+            && now.sequence == old.sequence
+            && conflicts(now) == conflicts(old)
+    }
     pub(super) fn selected_path(&self) -> isize {
         self.controls.files.table.selectedRow()
     }
@@ -373,6 +393,15 @@ impl Resolver {
             result.setAccessibilityHelp(Some(ns_string!(
                 "Review and edit the complete file before saving."
             )));
+            // Save writes the editor's text. Never start from an altered copy.
+            if result.string().to_string() != text {
+                self.stale = true;
+                self.outdated();
+                self.controls.status.setStringValue(ns_string!(
+                    "The editor cannot show this text exactly. Resolve the file in another app."
+                ));
+                return;
+            }
         }
         self.controls.save.setEnabled(self.reviewing && !self.stale);
         if self.stale {
@@ -391,7 +420,7 @@ impl Resolver {
             b.setEnabled(!busy && self.permits(b.tag()));
         }
     }
-    fn outdated(&mut self) {
+    pub(super) fn outdated(&mut self) {
         self.stale = true;
         self.controls
             .files_title
@@ -474,8 +503,14 @@ impl Resolver {
 impl Window {
     pub fn resolve_dialog(&mut self, s: Arc<Snapshot>, data: Arc<Conflict>) {
         if let Some(r) = &mut self.resolver {
-            if r.data != data || r.s != s {
+            r.failures = 0;
+            r.recheck = None;
+            if r.data != data || !r.still_applies(&s) {
                 r.outdated()
+            } else if r.s != s {
+                // Same conflict in a newer snapshot. Keep every decision.
+                r.s = s.clone();
+                self.snapshot = Some(s);
             }
             return;
         }
@@ -508,6 +543,8 @@ impl Window {
             reviewing: false,
             touched: false,
             stale: false,
+            recheck: None,
+            failures: 0,
         };
         r.render(None);
         self.window.makeFirstResponder(Some(&r.controls.result));
@@ -634,7 +671,7 @@ impl Window {
             }
             SAVE_RESULT if r.reviewing && !r.stale => {
                 let value = r.draft();
-                if !markers_ok(&value)
+                if !markers_ok(value.as_bytes(), r.data.marker_size)
                     || (!self.probe
                         && !whole::confirm(
                             &r.data.change.path.display(),
@@ -707,8 +744,11 @@ impl Window {
             && !self.session.pending(Slot::Write)
             && !self.session.pending(Slot::Inventory)
             && !self.session.pending(Slot::Status)
-            && self.session.changed()
+            && (self.session.changed()
+                || r.recheck
+                    .is_some_and(|when| std::time::Instant::now() >= when))
         {
+            r.recheck = None;
             self.session.request(Query::Status(r.s.repo.clone()));
         }
     }
@@ -756,18 +796,31 @@ impl Window {
         let Some(r) = &mut self.resolver else {
             return false;
         };
-        if matches!(slot, Slot::Write | Slot::Inventory | Slot::Status) {
-            r.outdated();
-            if slot == Slot::Write {
-                r.controls.result.setEditable(true);
-            }
-            if slot != Slot::Write {
-                return true;
-            }
-            ask("Could not verify the operation", err, &["OK"]);
-            return true;
+        if !matches!(slot, Slot::Write | Slot::Inventory | Slot::Status) {
+            return false;
         }
-        false
+        // Another tool may hold a lock for a moment. A saved file that Git did
+        // not stage is reported separately, so a new read decides here.
+        let write = slot == Slot::Write;
+        r.failures = if write {
+            0
+        } else {
+            r.failures.saturating_add(1)
+        };
+        if r.failures > 3 {
+            r.outdated();
+        } else if !r.stale {
+            let delay = std::time::Duration::from_secs(if write { 0 } else { 2 });
+            r.recheck = Some(std::time::Instant::now() + delay);
+            r.controls.status.setStringValue(ns_string!(
+                "Checking this conflict again. Your choices are kept."
+            ));
+        }
+        if write {
+            r.controls.result.setEditable(true);
+            ask("Could not verify the operation", err, &["OK"]);
+        }
+        true
     }
 }
 pub fn confirm_text(title: &str, description: &str, value: &str, verb: &str) -> bool {

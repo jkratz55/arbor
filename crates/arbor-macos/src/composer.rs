@@ -197,6 +197,14 @@ pub struct Layout {
     pub expand: Retained<NSButton>,
     pub list: Retained<NSScrollView>,
 }
+/// Undo entries refer to the text they changed. Replaying one after that text
+/// was replaced raises an exception and leaves the window's undo stuck.
+pub(super) fn forget_undo(view: &NSView) {
+    if let Some(manager) = view.undoManager() {
+        manager.removeAllActions();
+    }
+}
+
 impl Compose {
     /// Call only after the draft has been sampled or a session departure
     /// accepted. TextKit may keep detached storage until a later event. Break
@@ -212,12 +220,14 @@ impl Compose {
             if field.currentEditor().is_some() {
                 field.abortEditing();
             }
+            forget_undo(&field);
             field.setStringValue(ns_string!(""));
             if let Some(summary) = field.downcast_ref::<SummaryField>() {
                 summary.ivars().setString(ns_string!(""));
             }
         }
         if let Some(view) = body {
+            forget_undo(&view);
             view.setString(ns_string!(""));
         }
     }

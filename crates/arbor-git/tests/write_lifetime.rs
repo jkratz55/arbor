@@ -247,7 +247,14 @@ async fn nonempty_writer_lock_is_never_passed_to_git_or_classified_as_contention
     let repo = Arc::new(inspect(&f.root).unwrap());
     let dir = f.home().join("store");
     let db = Arc::new(Database::open(&dir).unwrap());
-    let path = dir.join(format!("{}-{}.lock", repo.common.device, repo.common.inode));
+    // Reading Activity creates the shared lock. Its name is private to the store.
+    assert!(db.activity(&repo).unwrap().is_empty());
+    let mut locks = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "lock"));
+    let path = locks.next().unwrap();
+    assert!(locks.next().is_none());
     fs::write(&path, b"unrelated file").unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     let git = Runner::isolated(f.home()).unwrap();

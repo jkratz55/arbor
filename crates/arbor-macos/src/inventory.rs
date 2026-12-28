@@ -724,7 +724,7 @@ impl Panel {
             Some(s)=>{
                 let staged=s.status.changes.iter().filter(|c|c.side==arbor_domain::Side::Staged).count();
                 let conflicts=s.status.changes.iter().filter(|c|c.side==arbor_domain::Side::Conflict).count();
-                let clean=s.status.changes.is_empty()&&s.operation==arbor_domain::Operation::Idle;
+                let clean=s.status.clean()&&s.operation==arbor_domain::Operation::Idle;
                 self.controls[3].setEnabled(self.controls[2].isEnabled()&&!self.stale&&!open&&clean&&issue.is_none()&&!tree.locked&&self.controls[0].isEnabled()&&matches!(s.status.head,Some(arbor_domain::Head::Attached(..))));
                 let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
                 format!("{} changed paths    ·    {staged} staged    ·    {conflicts} conflicts\nOperation    {:?}\nObserved     {}",s.status.paths(),s.operation,timestamp(now as i64))
@@ -768,7 +768,7 @@ impl Panel {
         self.controls[3].setEnabled(
             s.operation == arbor_domain::Operation::Idle
                 && !s.repo.bare
-                && s.status.changes.is_empty()
+                && s.status.clean()
                 && s.status.head.as_ref().and_then(Head::oid).is_some()
                 && !self.stale,
         );

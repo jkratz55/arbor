@@ -158,6 +158,40 @@ impl Window {
 }
 
 impl Window {
+    /// Deleting a tracking branch is local, but it needs the server's answer.
+    /// The worker asks for it again and refuses if the branch still exists.
+    pub(crate) fn tracking_stopped(&mut self, stale: &arbor_app::operations::StaleTracking) {
+        if self.checkout.as_ref() != Some(&stale.repo) {
+            return;
+        }
+        self.status
+            .setStringValue(ns_string!("Check a local tracking branch."));
+        let name = arbor_domain::display_bytes(stale.branch.as_bytes());
+        let choice = ask(
+            if stale.stopped_fetch {
+                "Fetch stopped · Nothing changed"
+            } else {
+                "This remote branch is already tracked"
+            },
+            &format!(
+                "{stale}\n\nArbor first contacts {} to confirm that {name} is gone. It keeps the old commit in View → Recovery for 30 days. The server is not changed.",
+                stale.remote
+            ),
+            &["Cancel", "Delete Tracking Branch"],
+        );
+        if choice == 1 {
+            self.submit(Action::Reference(
+                arbor_app::operations::ReferenceEdit::Untrack {
+                    remote: stale.remote.clone(),
+                    branch: stale.branch.clone(),
+                    tip: stale.tip.clone(),
+                },
+            ));
+        } else {
+            self.refresh();
+        }
+    }
+
     /// A preflight refusal has no automatic retry. Keep unsaved edits in
     /// the conflict editor available for export until the user reloads.
     pub(crate) fn checkout_stopped(&mut self, stop: &arbor_app::operations::CheckoutObstruction) {

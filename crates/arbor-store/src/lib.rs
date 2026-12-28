@@ -16,6 +16,8 @@ use std::{
 };
 
 mod copies;
+mod identity;
+use identity::{fingerprint, open_name, saved_open_name, shared_key};
 mod journal;
 mod message;
 mod replay;
@@ -25,7 +27,7 @@ pub struct Database {
     support: fs::File,
     conn: Mutex<Connection>,
 }
-const SCHEMA: i64 = 6;
+const SCHEMA: i64 = 7;
 const MIGRATION: &str = include_str!("001.sql");
 
 impl Database {
@@ -117,7 +119,10 @@ impl Database {
             if version < 5 {
                 migration.push_str(include_str!("005.sql"));
             }
-            migration.push_str(include_str!("006.sql"));
+            if version < 6 {
+                migration.push_str(include_str!("006.sql"));
+            }
+            migration.push_str(include_str!("007.sql"));
             migrate(&mut db, &migration)?;
         }
         db.execute_batch(
@@ -207,19 +212,6 @@ fn migrate(conn: &mut Connection, sql: &str) -> Result<()> {
     Ok(())
 }
 
-/// Encode all three physical directories, not just the visible path. A relocated
-/// gitdir or a replaced checkout must invalidate the trust decision.
-fn fingerprint(repo: &Checkout) -> Vec<u8> {
-    let mut v = vec![u8::from(repo.bare)];
-    for folder in [&repo.root, &repo.git_dir, &repo.common] {
-        v.extend(folder.device.to_le_bytes());
-        v.extend(folder.inode.to_le_bytes());
-        v.extend(folder.canonical.as_os_str().as_bytes());
-        v.push(0);
-    }
-    v
-}
-
 fn drafts_enabled(db: &Connection) -> Result<bool> {
     let flag: Option<Vec<u8>> = db
         .query_row("SELECT value FROM settings WHERE key='drafts'", [], |r| {
@@ -229,11 +221,8 @@ fn drafts_enabled(db: &Connection) -> Result<bool> {
     Ok(flag.is_none_or(|v| v == [1]))
 }
 impl Database {
-    fn open_lock(&self, device: u64, inode: u64) -> Result<fs::File> {
-        // Keep one inode per physical root. Removing a lock file while another
-        // instance still holds an old descriptor would split the lock domain.
-        self.lock_file(&format!("open-{device}-{inode}.lock"))
-    }
+    /// Keep one inode per name. Removing a lock file while another instance
+    /// still holds an old descriptor would split the lock domain.
     fn lock_file(&self, name: &str) -> Result<fs::File> {
         use rustix::fs::{Mode, OFlags, openat};
         check_support(&self.dir, &self.support)?;
@@ -310,10 +299,14 @@ impl Store for Database {
     ) -> Result<arbor_app::operations::Lease> {
         use arbor_app::{operations::Lease, store::CheckoutUse};
         self.check_setup(&repo.root)?;
-        let file = self.open_lock(repo.root.device, repo.root.inode)?;
+        let file = self.lock_file(&open_name(&repo.root))?;
         match usage {
-            CheckoutUse::Open => Lease::shared(file)
-                .context("This worktree is being removed. Refresh the worktree list."),
+            CheckoutUse::Open => {
+                let lease = Lease::shared(file)
+                    .context("This worktree is being removed. Refresh the worktree list.")?;
+                self.adopt(repo)?;
+                Ok(lease)
+            }
             CheckoutUse::Remove => Lease::acquire(file)
                 .context("This worktree is open in Arbor. Close its windows before removing it."),
         }
@@ -450,6 +443,7 @@ impl Store for Database {
         Ok(result.unwrap_or_else(empty))
     }
     fn trusted(&self, repo: &Checkout) -> Result<bool> {
+        self.adopt(repo)?;
         let db = self.lock()?;
         Ok(db
             .query_row(
@@ -496,15 +490,7 @@ impl Store for Database {
                                 },
                             "Saved repositories changed. Refresh Privacy and review again."
                         );
-                        // The first field after the bare flag identifies the physical root.
-                        let root = b
-                            .identity
-                            .get(1..17)
-                            .context("Missing saved location identity")?;
-                        let lock = self.open_lock(
-                            u64::from_le_bytes(root[..8].try_into()?),
-                            u64::from_le_bytes(root[8..].try_into()?),
-                        )?;
+                        let lock = self.lock_file(&saved_open_name(&b.identity)?)?;
                         leases.push(arbor_app::operations::Lease::acquire(lock).context(
                             "A repository in this list is open. Close its windows and retry.",
                         )?);
@@ -968,7 +954,7 @@ mod migration_tests {
         old.pragma_update(None, "user_version", 3).unwrap();
         old.execute("INSERT INTO drafts(checkout,branch,mode,revision,message) VALUES(x'11',x'22','commit',1,'retained')",[]).unwrap();
         drop(old);
-        let first = dir.join("before-6.sqlite");
+        let first = dir.join("before-7.sqlite");
         fs::write(&first, b"incomplete attempt").unwrap();
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -1013,7 +999,7 @@ mod migration_tests {
         });
         assert_eq!(fs::read(first).unwrap(), b"incomplete attempt");
         for n in 1..=2 {
-            let path = dir.join(format!("before-6-{n}.sqlite"));
+            let path = dir.join(format!("before-7-{n}.sqlite"));
             assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
             let db = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .unwrap();
@@ -1028,11 +1014,11 @@ mod migration_tests {
                 "retained"
             );
         }
-        assert!(!dir.join("before-6-3.sqlite").exists());
+        assert!(!dir.join("before-7-3.sqlite").exists());
     }
     #[test]
     fn previous_schema_upgrade_retains_drafts_and_backup() {
-        for version in [1, 2, 3, 4, 5] {
+        for version in [1, 2, 3, 4, 5, 6] {
             upgrade(version)
         }
     }
@@ -1070,6 +1056,9 @@ mod migration_tests {
             )
             .unwrap();
         }
+        if version >= 6 {
+            old.execute_batch(include_str!("006.sql")).unwrap();
+        }
         if version >= 3 {
             old.execute("INSERT INTO operations(id,checkout,shared,action,phase,remote_name,destination,proposed_tip) VALUES(8,x'01',x'02','Push','Uncertain','origin','refs/heads/topic',?1)",["a".repeat(40)]).unwrap();
         }
@@ -1105,7 +1094,7 @@ mod migration_tests {
            OR (id=42 AND kind='ref' AND locator='refs/arbor/recovery/7' AND checksum=x'4567' AND expires=123458))",[],|r|r.get::<_,i64>(0)).unwrap(),2);
         db.execute_batch("DELETE FROM recovery; INSERT INTO recovery(operation,kind,locator,expires) VALUES(7,'ref','refs/arbor/recovery/7',56789);").unwrap();
         assert_eq!(db.last_insert_rowid(), 43);
-        let backup = dir.join("before-6.sqlite");
+        let backup = dir.join("before-7.sqlite");
         assert!(backup.is_file());
         let backup =
             Connection::open_with_flags(backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)

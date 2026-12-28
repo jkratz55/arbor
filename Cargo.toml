@@ -12,6 +12,7 @@ arbor-domain = { path = "crates/arbor-domain" }
 arbor-app = { path = "crates/arbor-app" }
 arbor-git = { path = "crates/arbor-git" }
 arbor-store = { path = "crates/arbor-store" }
+arbor-volume = { path = "crates/arbor-volume" }
 arbor-macos = { path = "crates/arbor-macos" }
 arbor-fixtures = { path = "crates/arbor-fixtures" }
 anyhow = "1"

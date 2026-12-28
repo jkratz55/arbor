@@ -267,7 +267,7 @@ impl Window {
         let small = w < 1150.;
         let bare = s.repo.bare;
         let idle = s.operation == Operation::Idle;
-        let clean = s.status.changes.is_empty();
+        let clean = s.status.clean();
         let history = self.work.history;
         let compact = !self.work.chrome.sidebar.unwrap_or(!small);
         self.work.compact = compact;

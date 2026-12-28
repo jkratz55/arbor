@@ -8,6 +8,7 @@ mod modes;
 pub use modes::Modes;
 pub mod patch;
 pub mod syntax;
+pub mod visible;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -143,6 +144,9 @@ pub struct Status {
     pub divergence: Option<(u64, u64)>,
     pub stashes: usize,
     pub changes: Vec<Change>,
+    /// Git could not list untracked files in time. Their absence proves
+    /// nothing, so this checkout must never be treated as clean.
+    pub untracked_unknown: bool,
 }
 
 /// Preserve a selection by raw path and side, then by the previous group order.
@@ -190,6 +194,11 @@ pub fn next_selection(
 }
 
 impl Status {
+    pub const UNTRACKED_UNKNOWN: &'static str = "Arbor could not list the untracked files in this checkout. Only actions that leave working files alone are available. Exclude generated folders with .gitignore, then refresh.";
+    /// No observed change, and nothing left unobserved.
+    pub fn clean(&self) -> bool {
+        self.changes.is_empty() && !self.untracked_unknown
+    }
     pub fn paths(&self) -> usize {
         self.changes
             .iter()

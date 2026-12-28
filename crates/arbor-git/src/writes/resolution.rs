@@ -5,6 +5,33 @@ use arbor_domain::{
     conflict::{Conflict, Proposal, Version, WholeChoice, WholeConflict},
 };
 
+fn region_text(bytes: &[u8]) -> Result<String> {
+    ensure!(bytes.len() <= 2 * MIB, "The file is larger than 2 MiB.");
+    let text = std::str::from_utf8(bytes)
+        .ok()
+        .filter(|text| !text.contains('\0'))
+        .context("The file is not UTF-8 text.")?;
+    ensure!(
+        !text.contains('\r'),
+        "The file uses carriage returns in its line endings."
+    );
+    Ok(text.to_owned())
+}
+
+/// Line endings are the only conversion allowed while resolving.
+fn only_line_endings(disk: &[u8], stored: &[u8]) -> bool {
+    if disk == stored {
+        return true;
+    }
+    let mut converted = Vec::with_capacity(disk.len());
+    for (i, b) in disk.iter().enumerate() {
+        if *b != b'\r' || disk.get(i + 1) != Some(&b'\n') {
+            converted.push(*b);
+        }
+    }
+    converted == stored
+}
+
 pub(super) struct Saved {
     path: RepoPath,
     stamp: Option<crate::observation::Stamp>,
@@ -115,16 +142,36 @@ impl Runner {
                     OsStr::new("check-attr"),
                     "-z".as_ref(),
                     "merge".as_ref(),
+                    "conflict-marker-size".as_ref(),
+                    "filter".as_ref(),
+                    "working-tree-encoding".as_ref(),
+                    "ident".as_ref(),
                     "--".as_ref(),
                     name,
                 ],
                 token,
             )
             .await?;
-        let external_only = !(attr.ends_with(b"\0unspecified\0")
-            || attr.ends_with(b"\0text\0")
-            || attr.ends_with(b"\0unset\0")
-            || attr.ends_with(b"\0binary\0"));
+        let values = attr
+            .split(|b| *b == 0)
+            .skip(2)
+            .step_by(3)
+            .collect::<Vec<_>>();
+        let [merge, marker, conversions @ ..] = values.as_slice() else {
+            bail!("Incomplete Git attributes.")
+        };
+        let default = |value: &[u8]| matches!(value, b"unspecified" | b"unset");
+        // Say so before anyone starts a resolution that could not be staged.
+        ensure!(
+            conversions.len() == 3 && conversions.iter().all(|value| default(value)),
+            "This path uses a Git filter, encoding or ident attribute. Resolve it in another app, stage it with git add and refresh."
+        );
+        let external_only = !(default(merge) || matches!(*merge, b"text" | b"binary"));
+        let marker_size = std::str::from_utf8(marker)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|size| (1..=1000).contains(size))
+            .unwrap_or(7);
         ensure!(disk(&s.repo, path)? == stamp, "Working file changed.");
         Ok(WholeConflict {
             stages,
@@ -132,6 +179,7 @@ impl Runner {
             disk: data,
             stamp,
             external_only,
+            marker_size,
         })
     }
     pub async fn conflict(
@@ -152,33 +200,31 @@ impl Runner {
         let root = &s.repo.root.canonical;
         let change = &file.change;
         let stamp = file.stamp;
-        let working = file
-            .working()
-            .context("Review the missing file separately.")?;
-        ensure!(
-            !file.external_only
-                && working.bytes.len() <= 2 * MIB
-                && matches!(change.modes,arbor_domain::Modes::Conflict([a,b,c,_]) if a==b && b==c && c==working.git_mode()),
-            "Resolve the whole file."
-        );
-        let disk_text = std::str::from_utf8(working.bytes)?.to_owned();
-        ensure!(!disk_text.contains(['\0', '\r']), "Unsupported encoding.");
+        // Each reason is shown above the whole-file choices.
+        let working = file.working().context("The working file is missing.")?;
+        ensure!(!file.external_only, "This path uses a custom merge driver.");
         let mut sources = Vec::new();
         let mut ids = Vec::new();
         for entry in &file.stages {
-            let (id, bytes) = entry.as_ref().context("Missing stage.")?;
-            ensure!(bytes.len() <= 2 * MIB, "Oversized text stage.");
-            let text = std::str::from_utf8(bytes)?;
-            ensure!(
-                !text.contains(['\r', '\0'])
-                    && !text.contains("===============")
-                    && !text.contains("Arbor-")
-                    && (text.is_empty() || text.ends_with('\n')),
-                "Unsupported markers or line endings."
-            );
-            sources.push(text.to_owned());
+            let (id, bytes) = entry
+                .as_ref()
+                .context("The file was added or deleted on one side.")?;
+            sources.push(region_text(bytes)?);
             ids.push(id.clone());
         }
+        ensure!(
+            matches!(change.modes,arbor_domain::Modes::Conflict([a,b,c,_]) if a==b && b==c && c==working.git_mode()),
+            "The versions have different file modes."
+        );
+        let disk_text = region_text(working.bytes)?;
+        let open_end = |text: &str| !text.is_empty() && !text.ends_with('\n');
+        ensure!(
+            sources[1].is_empty()
+                || sources[2].is_empty()
+                || open_end(&sources[1]) == open_end(&sources[2]),
+            "Only one version ends with a newline."
+        );
+        let size = Proposal::marker_size(&sources);
         let stages: [Oid; 3] = ids
             .try_into()
             .map_err(|_| anyhow::anyhow!("Missing input."))?;
@@ -197,7 +243,7 @@ impl Runner {
             .await?;
         ensure!(
             attr.ends_with(b"\0unspecified\0") || attr.ends_with(b"\0text\0"),
-            "Whole-file merge required."
+            "Git attributes mark this path as binary."
         );
         let output = self
             .run(
@@ -207,7 +253,7 @@ impl Runner {
                     "-p",
                     "--object-id",
                     "--diff3",
-                    "--marker-size=15",
+                    &format!("--marker-size={size}"),
                     "-L",
                     "Arbor-left",
                     "-L",
@@ -227,9 +273,13 @@ impl Runner {
         let count = output
             .code
             .filter(|n| (0..127).contains(n))
-            .context("Merge proposal unavailable.")? as usize;
-        let proposal = Proposal::parse(std::str::from_utf8(&output.bytes)?, count)
-            .context("Ambiguous conflict markers. Resolve externally.")?;
+            .context("Git could not propose a merge of these versions.")?
+            as usize;
+        let mut proposal = Proposal::parse(std::str::from_utf8(&output.bytes)?, count, size)
+            .context("Git's merge proposal has ambiguous markers.")?;
+        proposal.trim_end = proposal.suffix.is_empty()
+            && !proposal.regions.is_empty()
+            && sources[1..].iter().any(|text| open_end(text));
         Ok(Conflict {
             sources: sources
                 .try_into()
@@ -239,6 +289,7 @@ impl Runner {
             disk: disk_text,
             stamp,
             proposal,
+            marker_size: file.marker_size,
         })
     }
 }
@@ -250,7 +301,6 @@ impl Transaction<'_> {
             result.len() <= 2 * MIB && !result.contains(['\0', '\r']),
             "Unsupported result format."
         );
-        self.check_filters(path).await?;
         ensure!(
             self.git.conflict(s, &conflict.change, &self.token).await? == *conflict,
             "Conflict or disk file changed. Reload before saving."
@@ -285,7 +335,6 @@ impl Transaction<'_> {
             },
             "Use the configured merge tool for this file."
         );
-        self.check_filters(path).await?;
         ensure!(
             self.git
                 .whole_conflict(&self.plan.expected, &file.change, &self.token)
@@ -441,9 +490,24 @@ impl Transaction<'_> {
         // Never stage a replacement that arrived between review and Git's
         // index lock. Feed Git only the reviewed bytes and explicit mode.
         let mut resolved = None;
+        let mut staged = None;
         let mut input = if let Some(v) = result {
-            let raw = self.run(&["hash-object", "-w", "--stdin"], v.bytes).await?;
+            // Apply the path's line ending rules exactly as git add would.
+            let args: [&OsStr; 5] = [
+                "hash-object".as_ref(),
+                "-w".as_ref(),
+                "--stdin".as_ref(),
+                "--path".as_ref(),
+                OsStr::from_bytes(path.bytes()),
+            ];
+            let raw = self.run(&args, v.bytes).await?;
             let id = Oid::parse(raw.trim_ascii()).context("Invalid result object.")?;
+            let stored = self.read(&["cat-file", "blob", id.full()]).await?;
+            ensure!(
+                only_line_endings(v.bytes, &stored),
+                "Git would stage different contents than the reviewed file. Check its attributes and stage it with Git."
+            );
+            staged = Some(id.clone());
             let mut record = format!("H {:06o} {} 0\t", v.git_mode(), id.full()).into_bytes();
             record.extend_from_slice(path.bytes());
             record.push(0);
@@ -504,7 +568,7 @@ impl Transaction<'_> {
                 parts.next() == Some(b"0".as_slice())
                     && parts.next().is_none()
                     && row[tab + 1..].strip_suffix(&[0]) == Some(path.bytes())
-                    && self.read(&["cat-file", "blob", id.full()]).await? == result.bytes,
+                    && Some(&id) == staged.as_ref(),
                 "Index differs from the result. Inspect before continuing."
             );
         } else {

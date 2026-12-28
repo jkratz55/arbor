@@ -95,7 +95,7 @@ pub(super) fn verify(extracted: &Path) -> Result<()> {
     guard.protect(&app)?;
     launch(&binary, &home)?;
     let check = "PRAGMA quick_check; PRAGMA user_version; SELECT count(*) FROM bookmarks; SELECT count(*) FROM drafts;";
-    if sql(&home, check, false)? != "ok\n6\n0\n0" {
+    if sql(&home, check, false)? != "ok\n7\n0\n0" {
         return Err(Error::other("Unexpected fresh Arbor database"));
     }
     sql(
@@ -104,7 +104,7 @@ pub(super) fn verify(extracted: &Path) -> Result<()> {
         true,
     )?;
     launch(&binary, &home)?;
-    if sql(&home, check, false)? != "ok\n6\n0\n1"
+    if sql(&home, check, false)? != "ok\n7\n0\n1"
         || sql(
             &home,
             "SELECT message FROM drafts WHERE checkout=x'22' AND branch=x'44' AND mode='commit' AND revision=1;",
@@ -119,7 +119,7 @@ pub(super) fn verify(extracted: &Path) -> Result<()> {
             .arg(&app),
     );
     println!(
-        "Extracted read-only app passed isolated startup, schema 6, SQLite quick checks, draft retention, relaunch and signature verification."
+        "Extracted read-only app passed isolated startup, schema 7, SQLite quick checks, draft retention, relaunch and signature verification."
     );
     Ok(())
 }

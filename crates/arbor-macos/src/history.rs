@@ -96,7 +96,8 @@ impl Window {
     pub fn reveal(&mut self, id: Oid) {
         let locate = self.panel.is_none() && self.work.history && !self.work.query.is_empty();
         self.remember();
-        if self.panel.is_some() {
+        let left_panel = self.panel.is_some();
+        if left_panel {
             self.start_panel();
             self.panel = None;
         }
@@ -117,6 +118,10 @@ impl Window {
                     origin: None,
                 });
             }
+        }
+        if left_panel {
+            // A panel can stay open across changes it only marks as stale.
+            self.refresh();
         }
     }
 }

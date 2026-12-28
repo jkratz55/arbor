@@ -3,11 +3,16 @@ use super::*;
 use arbor_domain::conflict::Version;
 
 fn preview(buf: &[u8]) -> String {
-    if let Ok(s) = std::str::from_utf8(buf)
-        && !s.contains('\0')
-        && buf.len() <= 2 * 1024 * 1024
-    {
-        return s.into();
+    if buf.len() <= 2 * 1024 * 1024 && !buf.contains(&0) {
+        let shown = arbor_domain::visible::characters;
+        return match std::str::from_utf8(buf) {
+            Ok(text) => shown(text).collect(),
+            // Legacy text is still worth reading, above all for markers.
+            Err(_) => format!(
+                "Not UTF-8. Unreadable bytes appear as \u{fffd}.\n\n{}",
+                shown(&String::from_utf8_lossy(buf)).collect::<String>()
+            ),
+        };
     }
     use std::fmt::Write;
     let mut out = format!("First {} bytes in hex\n\n", buf.len().min(512));

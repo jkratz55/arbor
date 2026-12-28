@@ -61,6 +61,9 @@ pub(super) fn description(s: &Snapshot, p: &Patch) -> String {
             if bytes == 1 { "byte" } else { "bytes" }
         ));
     }
+    if p.hidden {
+        label.push_str("    ·    Hidden characters marked");
+    }
     if c.side != Side::Conflict && !c.submodule {
         let hint = if let Some(reason) = s.features.stage_limit(c, false) {
             // The full explanation already occupies the path subtitle.

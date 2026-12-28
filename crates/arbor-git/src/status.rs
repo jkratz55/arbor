@@ -363,6 +363,32 @@ pub(super) fn operation(repo: &Checkout, status: &Status) -> Operation {
     }
 }
 
+/// Remember a checkout whose untracked walk was too large. Each write reads
+/// several snapshots, and none should repeat a scan that just ran out.
+#[derive(Default)]
+pub(crate) struct Skipped(
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::time::Instant>>,
+);
+impl Skipped {
+    const RETRY: std::time::Duration = std::time::Duration::from_secs(600);
+    fn remember(&self, repo: &Checkout) {
+        let mut paths = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        paths.insert(repo.git_dir.canonical.clone(), std::time::Instant::now());
+    }
+    fn contains(&self, repo: &Checkout) -> bool {
+        let mut paths = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        paths.retain(|_, when| when.elapsed() < Self::RETRY);
+        paths.contains_key(&repo.git_dir.canonical)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Untracked {
+    Together,
+    Separately,
+    Omitted,
+}
+
 impl Runner {
     pub async fn status(
         &self,
@@ -401,13 +427,32 @@ impl Runner {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => return Err(e).context("Cannot inspect the Git index."),
         };
-        self.stored_objects().read_status(repo, token, split).await
+        let reader = self.stored_objects();
+        let scan = if self.untracked.contains(repo) {
+            Untracked::Omitted
+        } else if split {
+            Untracked::Separately
+        } else {
+            Untracked::Together
+        };
+        match reader.read_status(repo, token, scan).await {
+            // The tracked half is cheap and still useful. Say what is missing.
+            Err(e)
+                if scan != Untracked::Omitted
+                    && !token.canceled()
+                    && (e.is::<crate::runner::Timeout>() || e.is::<crate::runner::Limit>()) =>
+            {
+                self.untracked.remember(repo);
+                reader.read_status(repo, token, Untracked::Omitted).await
+            }
+            result => result,
+        }
     }
     async fn read_status(
         &self,
         repo: &Checkout,
         token: &Cancellation,
-        split: bool,
+        scan: Untracked,
     ) -> Result<(Status, Operation)> {
         let root = &repo.root.canonical;
         let mut parser = Porcelain::default();
@@ -421,10 +466,10 @@ impl Runner {
                     "-z",
                     "--branch",
                     "--show-stash",
-                    if split {
-                        "--untracked-files=no"
-                    } else {
+                    if scan == Untracked::Together {
                         "--untracked-files=all"
+                    } else {
+                        "--untracked-files=no"
                     },
                     "--ignore-submodules=dirty",
                 ],
@@ -444,7 +489,8 @@ impl Runner {
         }
         response?;
         let mut status = parser.finish()?;
-        if split {
+        status.untracked_unknown = scan == Untracked::Omitted;
+        if scan == Untracked::Separately {
             token.report_tracked(&status);
             let others = self
                 .read(
@@ -641,9 +687,15 @@ mod tests {
             let repo = inspect(&f.root).unwrap();
             let git = Runner::isolated(f.home()).unwrap();
             let token = Cancellation::default();
-            let all = git.read_status(&repo, &token, false).await.unwrap();
+            let all = git
+                .read_status(&repo, &token, Untracked::Together)
+                .await
+                .unwrap();
             assert!(token.tracked().is_none());
-            let separate = git.read_status(&repo, &token, true).await.unwrap();
+            let separate = git
+                .read_status(&repo, &token, Untracked::Separately)
+                .await
+                .unwrap();
             assert_eq!(all, separate);
             let preview = token.tracked().unwrap();
             assert!(preview.changes.iter().all(|c| c.code != b'?'));
@@ -667,6 +719,33 @@ mod tests {
             assert!(token.tracked().is_none());
         }
     }
+    #[tokio::test]
+    async fn slow_untracked_walk_keeps_tracked_changes_and_is_not_repeated() {
+        let f = Fixture::mixed("sha1");
+        let shim = f.git_script(
+            r#"#!/bin/sh
+export GIT_CONFIG_NOSYSTEM=1
+case " $* " in
+    *" --untracked-files=all "*)
+        echo walk >> "$HOME/walks"
+        exec sleep 20 ;;
+esac
+exec /usr/bin/git "$@"
+"#,
+        );
+        let mut git = Runner::new(shim, f.home().to_owned()).unwrap();
+        // Keep every other scan comfortable on a busy machine.
+        git.limits.scan = std::time::Duration::from_secs(3);
+        let repo = inspect(&f.root).unwrap();
+        for _ in 0..2 {
+            let (status, _) = git.status(&repo, &Cancellation::default()).await.unwrap();
+            assert!(status.untracked_unknown && !status.clean());
+            assert_eq!(status.changes.len(), 4);
+            assert!(status.changes.iter().all(|c| c.code != b'?'));
+        }
+        assert_eq!(std::fs::read(f.home().join("walks")).unwrap(), b"walk\n");
+    }
+
     #[test]
     fn porcelain_fragments_match_git_at_every_byte_boundary() {
         for format in ["sha1", "sha256"] {

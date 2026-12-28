@@ -8,9 +8,6 @@ use arbor_domain::{Head, Oid, RepoPath};
 use std::io::Write;
 const MIB: usize = 1024 * 1024;
 
-fn shared_key(repo: &Checkout) -> String {
-    format!("{}-{}", repo.common.device, repo.common.inode)
-}
 fn parse_oid(value: Option<String>) -> Option<Oid> {
     value.and_then(|s| Oid::parse(s.as_bytes()))
 }
@@ -305,12 +302,19 @@ impl Journal for Database {
             tip,
         })
     }
-    fn publication_candidates(&self, repo: &Checkout) -> Result<Vec<Oid>> {
+    fn publication_candidates(&self, repo: &Checkout) -> Result<Vec<(Oid, i64)>> {
         let db = self.lock()?;
-        let mut q=db.prepare("SELECT DISTINCT coalesce(proposed_tip,before_id) FROM operations WHERE shared=? AND action IN ('Publish','Push','Replace remote tip','Publish tag') AND phase NOT IN ('Canceled','Failed') AND coalesce(proposed_tip,before_id) IS NOT NULL")?;
-        q.query_map([shared_key(repo).as_bytes()], |r| r.get::<_, String>(0))?
-            .map(|id| Oid::parse(id?.as_bytes()).context("Invalid remote observation in Activity."))
-            .collect()
+        let mut q=db.prepare("SELECT coalesce(proposed_tip,before_id) AS tip,max(created) FROM operations WHERE shared=? AND action IN ('Publish','Push','Replace remote tip','Publish tag') AND phase NOT IN ('Canceled','Failed') AND coalesce(proposed_tip,before_id) IS NOT NULL GROUP BY tip")?;
+        q.query_map([shared_key(repo).as_bytes()], |r| {
+            Ok((r.get::<_, String>(0)?, r.get(1)?))
+        })?
+        .map(|row| {
+            let (id, when) = row?;
+            let id =
+                Oid::parse(id.as_bytes()).context("Invalid remote observation in Activity.")?;
+            Ok((id, when))
+        })
+        .collect()
     }
     fn archives(&self, repo: &Checkout) -> Result<Vec<Archive>> {
         let db = self.lock()?;

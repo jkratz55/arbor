@@ -186,6 +186,16 @@ impl Window {
             return;
         }
         let Some(target) = Target::new(&snapshot, incoming) else {
+            // Drafts belong to a branch. Git keeps this message by itself.
+            if matches!(purpose, Purpose::Continue) {
+                self.confirm_continue(&snapshot, None);
+            } else {
+                ask(
+                    "Switch to a branch first",
+                    "This action creates a commit on a local branch. Create or switch to one, then try again.",
+                    &["OK"],
+                );
+            }
             return;
         };
         self.work.merge_record = None;
@@ -205,6 +215,24 @@ impl Window {
         });
     }
 
+    fn confirm_continue(&mut self, snapshot: &Snapshot, record: Option<Record>) {
+        let detached = matches!(snapshot.status.head, Some(arbor_domain::Head::Detached(_)));
+        if let Some(text) = &snapshot.prepared_message
+            && confirm_text(
+                "Complete merge",
+                if detached {
+                    "Git will commit the staged result with the following prepared message, subject to cleanup and hooks. HEAD is detached, so create a branch afterward to keep the merge."
+                } else {
+                    "Git will commit the staged result with the following prepared message, subject to cleanup and hooks."
+                },
+                text,
+                "Continue",
+            )
+        {
+            self.submit_reviewed(Action::Integrate(Integration::Continue), record);
+        }
+    }
+
     pub(super) fn got_message(&mut self, record: Record) {
         let Some(mut edit) = self.work.message.take() else {
             return;
@@ -216,16 +244,7 @@ impl Window {
                 return;
             }
             if matches!(edit.purpose, Purpose::Continue) {
-                if let Some(text) = &edit.snapshot.prepared_message
-                    && confirm_text(
-                        "Complete merge",
-                        "Git will commit the staged result with the following prepared message, subject to cleanup and hooks.",
-                        text,
-                        "Continue",
-                    )
-                {
-                    self.submit_reviewed(Action::Integrate(Integration::Continue), Some(record));
-                }
+                self.confirm_continue(&edit.snapshot, Some(record));
                 return;
             }
             edit.value = if !record.message.is_empty() {

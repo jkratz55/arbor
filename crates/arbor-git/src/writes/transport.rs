@@ -1,7 +1,7 @@
 use super::*;
 use crate::setup::endpoint;
 use arbor_app::operations::{
-    PushReason, PushStop, RemotePlan, ReplacementReview, Transfer, TransferCommit,
+    PushReason, PushStop, RemotePlan, ReplacementReview, StaleTracking, Transfer, TransferCommit,
     replacement_issue,
 };
 
@@ -217,6 +217,18 @@ impl Runner {
         if kind == Transfer::Push && previous.is_none() {
             return Err(stopped(PushReason::MissingTracking).into());
         }
+        if kind == Transfer::Publish
+            && let Some(tip) = &previous
+        {
+            return Err(StaleTracking {
+                repo: s.repo.clone(),
+                remote: remote.to_owned(),
+                branch: target,
+                tip: tip.clone(),
+                stopped_fetch: false,
+            }
+            .into());
+        }
         ensure!(
             previous.is_none() == (kind == Transfer::Publish),
             "Unexpected tracking state. Fetch before continuing."
@@ -271,7 +283,7 @@ impl Runner {
             (plan.commits, plan.truncated) = self.transfer_log(s, &revisions, false, token).await?;
         } else {
             ensure!(
-                s.status.changes.is_empty(),
+                s.status.clean(),
                 "Commit or stash local changes before pulling."
             );
         }
@@ -316,7 +328,7 @@ impl Runner {
         );
         Ok(tip)
     }
-    async fn remote_id(
+    pub(super) async fn remote_id(
         &self,
         root: &Path,
         url: &str,
@@ -346,6 +358,30 @@ impl Transaction<'_> {
             .transfer_command(self.root(), url, args, &self.token)
             .await
     }
+    /// An atomic fetch changes nothing when one name collides. Point at the
+    /// tracking branch in the way, if this checkout really has it.
+    fn blocked_fetch(&self, p: &RemotePlan, error: anyhow::Error) -> anyhow::Error {
+        let s = &self.plan.expected;
+        let prefix = format!("refs/remotes/{}/", p.remote);
+        let Some(existing) = error
+            .downcast_ref::<crate::runner::RefBlocked>()
+            .map(|blocked| blocked.existing.clone())
+        else {
+            return error;
+        };
+        let known = s.refs.iter().find(|r| r.name == existing.as_bytes());
+        match (existing.strip_prefix(&prefix), known) {
+            (Some(branch), Some(reference)) => StaleTracking {
+                repo: s.repo.clone(),
+                remote: p.remote.clone(),
+                branch: branch.to_owned(),
+                tip: reference.tip.clone(),
+                stopped_fetch: true,
+            }
+            .into(),
+            _ => error,
+        }
+    }
     pub(super) async fn transfer(&mut self, p: &RemotePlan) -> Result<String> {
         let s = &self.plan.expected;
         ensure!(
@@ -362,6 +398,9 @@ impl Transaction<'_> {
                 == p,
             "Remote configuration changed. Review again."
         );
+        if p.kind == Transfer::Pull {
+            self.git.check_merge_options(s, &self.token).await?;
+        }
         if matches!(p.kind, Transfer::Fetch | Transfer::Pull) {
             self.ready().await?;
             ensure!(
@@ -386,7 +425,8 @@ impl Transaction<'_> {
                     &mapping(&p.remote),
                 ],
             )
-            .await?;
+            .await
+            .map_err(|error| self.blocked_fetch(p, error))?;
             let now = self.current().await?;
             ensure!(
                 now.status.head == s.status.head && now.index == s.index,
@@ -434,7 +474,7 @@ impl Transaction<'_> {
             {
                 ensure!(
                     now.operation == Operation::Idle
-                        && now.status.changes.is_empty()
+                        && now.status.clean()
                         && now.status.upstream == s.status.upstream,
                     "Fetch completed. Checkout changed, so pull stopped."
                 );
@@ -447,11 +487,14 @@ impl Transaction<'_> {
             self.read(&["merge-base", "--is-ancestor", old.full(), target.tip.full()])
                 .await
                 .context("Fetched. Branches diverged. Inspect History before integrating.")?;
+            self.git
+                .check_blobs(&now, Some(old), &target.tip, &self.token)
+                .await?;
             self.protect_tip(old).await?;
             self.verify_backups(&self.token).await?;
             ensure!(
                 now.operation == Operation::Idle
-                    && now.status.changes.is_empty()
+                    && now.status.clean()
                     && self.current().await? == now,
                 "Checkout changed. Pull stopped after fetch."
             );

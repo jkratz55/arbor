@@ -148,17 +148,53 @@ impl Transaction<'_> {
         let known = self
             .store
             .publication_candidates(&self.plan.expected.repo)?;
-        // Check all linked checkouts and all retained operations, including uncertain pushes.
-        for group in known.chunks(200) {
-            let mut args = vec!["merge-base", "--independent"];
-            args.push(id.full());
-            for sent in group {
-                ensure!(
-                    sent != id,
-                    "A previous push may have published this commit."
-                );
-                args.push(sent.full());
+        if known.is_empty() {
+            return Ok(());
+        }
+        // One pruned object would fail the whole ancestry query below.
+        let mut input = String::new();
+        for (sent, _) in &known {
+            input.push_str(&format!("{0}\n{0}^{{commit}}\n", sent.full()));
+        }
+        let kinds = self
+            .git
+            .run(
+                self.root(),
+                &["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+                input.as_bytes(),
+                &self.token,
+                32 * MIB,
+                true,
+            )
+            .await?
+            .success()?;
+        let kinds = kinds
+            .trim_ascii_end()
+            .split(|b| *b == b'\n')
+            .collect::<Vec<_>>();
+        let (kinds, rest) = kinds.as_chunks::<2>();
+        ensure!(
+            rest.is_empty() && kinds.len() == known.len(),
+            "Cannot verify earlier push ancestry. Create a recovery branch instead."
+        );
+        let mut commits = Vec::new();
+        let mut pruned = None;
+        for ((_, when), [object, commit]) in known.iter().zip(kinds) {
+            if object.ends_with(b" missing") {
+                pruned = pruned.max(Some(*when));
+            } else if let Some(sent) = commit.strip_suffix(b" commit") {
+                commits.push(Oid::parse(sent).context("Invalid pushed commit.")?);
             }
+            // A published tag of a file or folder has no ancestry.
+        }
+        ensure!(
+            !commits.contains(id),
+            "A previous push may have published this commit."
+        );
+        // Check all linked checkouts and all retained operations, including uncertain pushes.
+        for group in commits.chunks(200) {
+            let mut args = vec!["merge-base", "--independent", id.full()];
+            args.extend(group.iter().map(Oid::full));
             let independent = self.read(&args).await.context(
                 "Cannot verify earlier push ancestry. Create a recovery branch instead.",
             )?;
@@ -167,6 +203,23 @@ impl Transaction<'_> {
                     .split(|b| *b == b'\n')
                     .any(|line| line == id.full().as_bytes()),
                 "An earlier push may include this commit."
+            );
+        }
+        if let Some(pushed) = pruned {
+            // A push cannot contain a commit that did not exist yet.
+            let raw = self
+                .read(&[
+                    "log",
+                    "-1",
+                    "--no-show-signature",
+                    "--format=%ct",
+                    id.full(),
+                ])
+                .await?;
+            let committed = std::str::from_utf8(raw.trim_ascii())?.parse::<i64>().ok();
+            ensure!(
+                committed.is_some_and(|time| time > pushed),
+                "An earlier push may include this commit. Git has since removed the pushed object, so Arbor cannot compare them. Create a recovery branch, or rewrite the commit with Git if you know it was never shared."
             );
         }
         Ok(())

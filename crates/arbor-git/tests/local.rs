@@ -752,7 +752,7 @@ async fn trace_rename_and_attribution() {
     let lines = t.git.trace(&t.repo, request(true), &c).await.unwrap();
     assert_eq!(lines.rows.len(), 2);
     assert!(lines.rows[0].author.contains("Jamie Lee"));
-    assert!(lines.rows[0].time > 0);
+    assert!(lines.rows[0].time.is_some_and(|time| time > 0));
 }
 #[tokio::test]
 async fn tag_object_and_reference_operations() {
@@ -1475,7 +1475,11 @@ async fn lost_push_acknowledgment_is_verified_without_replaying() {
     assert_eq!(sent.remote, "origin");
     assert!(sent.previous.is_none());
     assert_eq!(
-        t.db.publication_candidates(&t.repo).unwrap(),
+        t.db.publication_candidates(&t.repo)
+            .unwrap()
+            .into_iter()
+            .map(|(tip, _)| tip)
+            .collect::<Vec<_>>(),
         vec![sent.proposed.clone()]
     );
     let check =
@@ -10573,4 +10577,713 @@ exec /usr/bin/git "$@"
     assert_eq!(before.index, t.snapshot().await.index);
     assert_eq!(original, t.git.stashes(&t.repo, &token).await.unwrap());
     assert_eq!(t.db.activity(&t.repo).unwrap()[0].phase, "Failed");
+}
+
+fn install_hook(f: &Fixture, name: &str, script: &str) {
+    let hook = format!(".git/hooks/{name}");
+    f.write(&hook, script);
+    fs::set_permissions(f.root.join(hook), fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[tokio::test]
+async fn commit_hooks_select_files_with_ordinary_pathspecs() {
+    for format in ["sha1", "sha256"] {
+        let t = Test::new(Fixture::mixed(format));
+        install_hook(
+            &t.f,
+            "pre-commit",
+            r#"#!/bin/sh
+printf '%s' "${GIT_LITERAL_PATHSPECS-unset}" > "$HOME/literal"
+test -z "$(git diff --cached --name-only -- '*.rs')"
+"#,
+        );
+        let before = t.snapshot().await;
+        let action = approve(&t.git, &t.repo).await;
+        assert!(t.execute(action).await.is_err(), "the guard did not run");
+        assert_eq!(fs::read(t.f.home().join("literal")).unwrap(), b"unset");
+        let after = t.snapshot().await;
+        assert_eq!(before.status, after.status);
+        assert_eq!(before.index, after.index);
+    }
+}
+
+#[tokio::test]
+async fn commit_hook_stash_keeps_the_reviewed_index_and_unstaged_edits() {
+    let t = Test::new(Fixture::new("sha1"));
+    for name in ["staged", "edited"] {
+        t.f.write(name, "base\n");
+    }
+    t.f.git(&["add", "."]);
+    t.f.git(&["commit", "-m", "Base"]);
+    t.f.write("staged", "reviewed\n");
+    t.f.git(&["add", "staged"]);
+    t.f.write("edited", "local\n");
+    install_hook(
+        &t.f,
+        "pre-commit",
+        "#!/bin/sh\nset -e\ngit stash push -q --keep-index\ngit stash pop -q\n",
+    );
+    let tree = t.f.git(&["write-tree"]);
+    let action = approve(&t.git, &t.repo).await;
+    let receipt = t.execute(action).await.unwrap();
+    assert!(receipt.verified, "{}", receipt.summary);
+    assert_eq!(t.f.git(&["rev-parse", "HEAD^{tree}"]), tree);
+    assert!(t.f.git(&["stash", "list"]).is_empty());
+    assert_eq!(fs::read(t.f.root.join("edited")).unwrap(), b"local\n");
+}
+
+#[tokio::test]
+async fn stopped_commit_lets_a_hook_restore_edits_and_reports_any_left_aside() {
+    for restores in [true, false] {
+        let t = Test::new(Fixture::mixed("sha1"));
+        // The hook reports on stderr first. A closed pipe would end it there.
+        install_hook(
+            &t.f,
+            "pre-commit",
+            &format!(
+                r#"#!/bin/sh
+git diff > "$HOME/aside"
+git checkout -q -- .
+restore() {{
+    sleep 0.4
+    echo 'Restoring unstaged edits' >&2
+    {} && git apply "$HOME/aside"
+    exit 1
+}}
+trap restore INT
+touch "$HOME/running"
+while :; do sleep 0.05; done
+"#,
+                restores
+            ),
+        );
+        let before = t.snapshot().await;
+        let plan = Plan::new(before.clone(), approve(&t.git, &t.repo).await);
+        let token = plan.cancel.clone();
+        let running = t.f.home().join("running");
+        let stop = async {
+            for _ in 0..500 {
+                if running.exists() {
+                    token.cancel();
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("hook did not start")
+        };
+        let (response, ()) = tokio::join!(t.git.execute(plan, t.db.clone()), stop);
+        let error = response.unwrap_err().to_string();
+        assert!(error.contains("Operation stopped"), "{error}");
+        assert_eq!(error.contains("no longer shows"), !restores, "{error}");
+        let after = t.snapshot().await;
+        assert_eq!(before.status.head, after.status.head);
+        assert_eq!(before.index, after.index);
+        assert_eq!(before.status == after.status, restores);
+        let text: &[u8] = if restores {
+            b"Atlas draft\n"
+        } else {
+            b"Atlas\n"
+        };
+        assert_eq!(fs::read(t.f.root.join("README.md")).unwrap(), text);
+        assert_eq!(t.db.activity(&t.repo).unwrap()[0].phase, "Interrupted");
+    }
+}
+
+#[tokio::test]
+async fn merge_refuses_before_git_can_reset_any_assume_unchanged_edit() {
+    for format in ["sha1", "sha256"] {
+        let t = Test::new(Fixture::new(format));
+        for name in ["one.yml", "two.yml", "other"] {
+            t.f.write(name, "base\n");
+        }
+        t.f.git(&["add", "."]);
+        t.f.git(&["commit", "-m", "Base"]);
+        t.f.git(&["switch", "-c", "topic"]);
+        t.f.write("one.yml", "incoming\n");
+        t.f.git(&["commit", "-am", "Incoming"]);
+        t.f.git(&["switch", "main"]);
+        t.f.write("other", "main\n");
+        t.f.git(&["commit", "-am", "Main"]);
+        let state = t.snapshot().await;
+        let topic = state.refs.iter().find(|r| r.name == b"refs/heads/topic");
+        let topic = topic.unwrap().tip.clone();
+        let approved = t.merge(&topic, "Merge topic").await;
+        t.f.git(&["update-index", "--assume-unchanged", "one.yml", "two.yml"]);
+        for name in ["one.yml", "two.yml"] {
+            t.f.write(name, "local\n");
+        }
+        let before = t.snapshot().await;
+        assert!(before.status.changes.is_empty());
+        let review = t
+            .git
+            .merge_review(&before, &topic, "Merge topic", &Cancellation::default())
+            .await;
+        assert!(review.unwrap_err().to_string().contains("may hide edits"));
+        // An earlier approval cannot bypass the check either.
+        assert!(t.execute(approved).await.is_err());
+        for name in ["one.yml", "two.yml"] {
+            assert_eq!(fs::read(t.f.root.join(name)).unwrap(), b"local\n");
+        }
+        let after = t.snapshot().await;
+        assert_eq!(before.status, after.status);
+        assert_eq!(before.index, after.index);
+        assert_eq!(after.operation, Operation::Idle);
+        assert_eq!(t.db.activity(&t.repo).unwrap()[0].phase, "Failed");
+    }
+}
+
+#[tokio::test]
+async fn abort_and_skip_save_an_ignored_file_at_the_old_name_of_a_rename() {
+    for (verb, step) in [
+        ("merge", Integration::Abort),
+        ("cherry-pick", Integration::Abort),
+        ("cherry-pick", Integration::Skip),
+        ("revert", Integration::Abort),
+    ] {
+        let t = Test::new(Fixture::new("sha1"));
+        let tracked = "a tracked line\n".repeat(20);
+        let rename = |from: &str, to: &str, ignore: &str, other: &str| {
+            t.f.git(&["mv", from, to]);
+            t.f.write(".gitignore", ignore);
+            t.f.write("other", other);
+            t.f.git(&["add", "."]);
+        };
+        t.f.write("config.json", &tracked);
+        t.f.write(".gitignore", "");
+        t.f.write("other", "base\n");
+        t.f.git(&["add", "."]);
+        t.f.git(&["commit", "-m", "Base"]);
+        if verb == "revert" {
+            // Undoing this commit moves the file away from its current name.
+            t.f.git(&["mv", "config.json", "example.json"]);
+            t.f.write(".gitignore", "config.json\n");
+            t.f.git(&["add", "."]);
+            t.f.git(&["commit", "-m", "Start"]);
+            rename("example.json", "config.json", "", "changed\n");
+            t.f.git(&["commit", "-m", "Rename"]);
+            t.f.write("other", "later\n");
+            t.f.git(&["commit", "-am", "Later"]);
+        } else {
+            t.f.git(&["switch", "-c", "topic"]);
+            rename("config.json", "example.json", "config.json\n", "topic\n");
+            t.f.git(&["commit", "-m", "Rename"]);
+            t.f.git(&["switch", "main"]);
+            t.f.write("other", "main\n");
+            t.f.git(&["commit", "-am", "Main"]);
+        }
+        let source = if verb == "revert" { "HEAD~1" } else { "topic" };
+        let started = t.f.command().args([verb, source]).output().unwrap();
+        assert!(!started.status.success());
+        assert!(!t.f.root.join("config.json").exists(), "{verb}");
+        t.f.write("config.json", "private\n");
+        let paused = t.snapshot().await;
+        assert!(paused.operation != Operation::Idle);
+        assert!(
+            paused
+                .status
+                .changes
+                .iter()
+                .all(|c| c.path.bytes() != b"config.json"),
+            "status must hide the ignored file"
+        );
+        let receipt = t.execute(Action::Integrate(step.clone())).await.unwrap();
+        assert!(
+            receipt.summary.contains("config.json"),
+            "{}",
+            receipt.summary
+        );
+        assert_eq!(
+            fs::read(t.f.root.join("config.json")).unwrap(),
+            tracked.as_bytes()
+        );
+        let saved = t.db.archives(&t.repo).unwrap();
+        let copy = saved
+            .iter()
+            .find(|a| a.path.as_ref().is_some_and(|p| p.bytes() == b"config.json"))
+            .unwrap_or_else(|| panic!("{verb} {step:?} kept no copy"));
+        assert_eq!(t.db.read_copy(&t.repo, copy.id).unwrap(), b"private\n");
+    }
+}
+
+fn tip(s: &Snapshot, name: &str) -> arbor_domain::Oid {
+    let found = s.refs.iter().find(|r| r.name == name.as_bytes());
+    found
+        .unwrap_or_else(|| panic!("missing {name}"))
+        .tip
+        .clone()
+}
+
+#[tokio::test]
+async fn branch_merge_options_cannot_change_a_reviewed_merge_or_pull() {
+    use arbor_app::operations::Transfer;
+    let t = Test::new(Fixture::new("sha1"));
+    t.f.write("base", "base\n");
+    t.f.git(&["add", "."]);
+    t.f.git(&["commit", "-m", "Base"]);
+    let server = t.f.home().join("server.git");
+    let url = server.to_str().unwrap();
+    t.f.git(&["init", "--bare", "-b", "main", url]);
+    t.f.git(&["remote", "add", "origin", url]);
+    t.f.git(&["push", "-u", "origin", "main"]);
+    t.f.git(&["switch", "-c", "topic"]);
+    t.f.write("incoming", "work\n");
+    t.f.git(&["add", "."]);
+    t.f.git(&["commit", "-m", "Incoming"]);
+    t.f.git(&["push", "origin", "topic:main"]);
+    t.f.git(&["switch", "main"]);
+    t.f.git(&["update-ref", "refs/remotes/origin/main", "main"]);
+    let c = Cancellation::default();
+    let state = t.snapshot().await;
+    let approved = t.merge(&tip(&state, "refs/heads/topic"), "Merge").await;
+    let pull = t.git.prepare(&state, Transfer::Pull, "origin", &c).await;
+    let pull = pull.unwrap();
+    t.f.git(&["config", "branch.main.mergeOptions", "-s ours"]);
+    let head = t.f.git(&["rev-parse", "HEAD"]);
+    for action in [approved, Action::Transfer(pull)] {
+        let error = t.execute(action).await.unwrap_err().to_string();
+        assert!(error.contains("merge options"), "{error}");
+        assert_eq!(t.f.git(&["rev-parse", "HEAD"]), head);
+        assert!(t.snapshot().await.status.clean());
+    }
+    t.f.git(&["config", "--unset", "branch.main.mergeOptions"]);
+    let action = t.merge(&tip(&state, "refs/heads/topic"), "Merge").await;
+    assert!(t.execute(action).await.unwrap().verified);
+    assert!(t.f.root.join("incoming").exists());
+}
+
+#[tokio::test]
+async fn partial_clone_refuses_before_a_missing_file_can_half_apply_a_checkout() {
+    let source = Fixture::new("sha1");
+    for name in ["keep", "gone", "area/changed"] {
+        source.write(name, name);
+    }
+    source.git(&["add", "."]);
+    source.git(&["commit", "-m", "Base"]);
+    source.git(&["switch", "-c", "other"]);
+    source.git(&["rm", "gone"]);
+    source.write("area/changed", "never downloaded\n");
+    source.git(&["commit", "-am", "Other"]);
+    source.git(&["switch", "main"]);
+    source.git(&["config", "uploadpack.allowFilter", "true"]);
+    for sparse in [false, true] {
+        let f = Fixture::new("sha1");
+        let address = format!("file://{}", source.root.display());
+        fs::remove_dir_all(&f.root).unwrap();
+        let mut args = vec!["-C", f.home().to_str().unwrap(), "clone"];
+        args.extend(["--filter=blob:none", "--no-local"]);
+        if sparse {
+            args.push("--sparse");
+        }
+        args.extend([address.as_str(), f.root.to_str().unwrap()]);
+        let clone = std::process::Command::new("/usr/bin/git")
+            .args(&args)
+            .env("HOME", f.home())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(clone.status.success(), "{clone:?}");
+        let t = Test::new(f);
+        t.f.git(&["config", "user.name", "Test"]);
+        t.f.git(&["config", "user.email", "test@example.invalid"]);
+        t.f.git(&["branch", "other", "origin/other"]);
+        let state = t.snapshot().await;
+        assert!(state.features.partial);
+        assert_eq!(state.features.sparse, sparse);
+        let target = tip(&state, "refs/heads/other");
+        let switch = Action::Switch {
+            branch: "other".into(),
+            tip: target.clone(),
+        };
+        let result = t.execute(switch).await;
+        if sparse {
+            // The missing file is outside this checkout, so Git never needs it.
+            assert!(result.unwrap().verified);
+            assert!(!t.f.root.join("area").exists());
+            continue;
+        }
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("area/changed"), "{error}");
+        let review = t
+            .git
+            .merge_review(&state, &target, "Merge", &Cancellation::default())
+            .await;
+        assert!(review.unwrap_err().to_string().contains("area/changed"));
+        let path = t.f.home().canonicalize().unwrap().join("peer");
+        let create = Action::Tree(arbor_app::operations::TreeAction::Create(
+            path.clone(),
+            "peer".into(),
+            target,
+        ));
+        assert!(t.execute(create).await.is_err());
+        assert!(!path.exists());
+        let after = t.snapshot().await;
+        assert_eq!(state.status, after.status);
+        assert_eq!(state.refs, after.refs);
+        assert!(t.f.root.join("gone").exists());
+    }
+}
+
+#[tokio::test]
+async fn pruned_push_blocks_only_commits_that_could_have_been_in_it() {
+    use arbor_app::operations::Transfer;
+    let t = Test::new(Fixture::new("sha1"));
+    t.f.write("file", "base\n");
+    t.f.git(&["add", "."]);
+    t.f.git(&["commit", "-m", "Base"]);
+    t.f.git(&["switch", "-c", "topic"]);
+    t.f.write("file", "old work\n");
+    t.f.git(&["commit", "-am", "Before the push"]);
+    let old = t.f.git(&["rev-parse", "HEAD"]);
+    t.f.git(&["switch", "-c", "pushed"]);
+    t.f.write("file", "pushed\n");
+    t.f.git(&["commit", "-am", "Pushed"]);
+    let server = t.f.home().join("server.git");
+    let url = server.to_str().unwrap();
+    t.f.git(&["init", "--bare", url]);
+    t.f.git(&["remote", "add", "origin", url]);
+    t.f.git(&["push", "origin", "main"]);
+    let state = t.snapshot().await;
+    let c = Cancellation::default();
+    let plan = t.git.prepare(&state, Transfer::Publish, "origin", &c).await;
+    t.execute(Action::Transfer(plan.unwrap())).await.unwrap();
+    // The server merged and deleted the branch, and Git pruned the commit.
+    t.f.git(&["switch", "topic"]);
+    t.f.git(&["branch", "-D", "pushed"]);
+    t.f.git(&["branch", "--set-upstream-to=origin/main"]);
+    t.f.git(&["update-ref", "-d", "refs/remotes/origin/pushed"]);
+    let sent = state.status.head.as_ref().unwrap().oid().unwrap().full();
+    let object = format!(".git/objects/{}/{}", &sent[..2], &sent[2..]);
+    fs::remove_file(t.f.root.join(object)).unwrap();
+    let amend = async || {
+        t.f.write("file", "amended\n");
+        t.f.git(&["add", "."]);
+        Action::Amend {
+            reviewed: staged(&t.git, &t.repo).await,
+            message: "Amended".into(),
+        }
+    };
+    let error = t.execute(amend().await).await.unwrap_err().to_string();
+    assert!(error.contains("removed the pushed object"), "{error}");
+    assert_eq!(t.f.git(&["rev-parse", "HEAD"]), old);
+    // This commit is newer than the push, so the push cannot contain it.
+    let later = "2099-01-01T00:00:00Z";
+    let commit =
+        t.f.command()
+            .args(["commit", "-am", "After the push"])
+            .env("GIT_AUTHOR_DATE", later)
+            .env("GIT_COMMITTER_DATE", later)
+            .output()
+            .unwrap();
+    assert!(commit.status.success());
+    t.f.write("file", "again\n");
+    let action = amend().await;
+    // Amending an identical tree is fine. Only publication is under test.
+    assert!(t.execute(action).await.unwrap().verified);
+}
+
+#[tokio::test]
+async fn stale_tracking_branch_is_named_and_deleted_only_when_the_server_agrees() {
+    use arbor_app::operations::{ReferenceEdit, StaleTracking, Transfer};
+    let t = Test::new(Fixture::new("sha1"));
+    t.f.write("file", "base\n");
+    t.f.git(&["add", "."]);
+    t.f.git(&["commit", "-m", "Base"]);
+    let server = t.f.home().join("server.git");
+    let url = server.to_str().unwrap();
+    let remote = |args: &[&str]| t.f.git(&[&["--git-dir", url], args].concat());
+    t.f.git(&["init", "--bare", "-b", "main", url]);
+    t.f.git(&["remote", "add", "origin", url]);
+    t.f.git(&["push", "-u", "origin", "main", "main:topic"]);
+    let c = Cancellation::default();
+    let state = t.snapshot().await;
+    let untrack = |branch: &str, tip: &arbor_domain::Oid| {
+        Action::Reference(ReferenceEdit::Untrack {
+            remote: "origin".into(),
+            branch: branch.into(),
+            tip: tip.clone(),
+        })
+    };
+    let base = tip(&state, "refs/remotes/origin/topic");
+    let error = t.execute(untrack("topic", &base)).await.unwrap_err();
+    assert!(error.to_string().contains("still has this branch"));
+    remote(&["update-ref", "-d", "refs/heads/topic"]);
+    remote(&["update-ref", "refs/heads/topic/sub", base.full()]);
+    remote(&["update-ref", "refs/heads/unrelated", base.full()]);
+    let fetch = async || {
+        let s = t.snapshot().await;
+        let plan = t.git.prepare(&s, Transfer::Fetch, "origin", &c).await;
+        t.execute(Action::Transfer(plan.unwrap())).await
+    };
+    let error = fetch().await.unwrap_err();
+    let stale = error.downcast_ref::<StaleTracking>().unwrap();
+    assert_eq!((stale.branch.as_str(), &stale.tip), ("topic", &base));
+    assert!(stale.stopped_fetch);
+    assert!(
+        t.execute(untrack("topic", &stale.tip))
+            .await
+            .unwrap()
+            .verified
+    );
+    let saved =
+        t.f.git(&["for-each-ref", "--format=%(objectname)", "refs/arbor"]);
+    assert_eq!(saved.trim_ascii(), base.full().as_bytes());
+    assert!(fetch().await.unwrap().verified);
+    let names = String::from_utf8(t.f.git(&["branch", "-r"])).unwrap();
+    assert!(names.contains("origin/topic/sub") && names.contains("origin/unrelated"));
+    // Publish reports the same situation instead of suggesting a Fetch that
+    // never removes the ref.
+    t.f.git(&["switch", "-c", "gone"]);
+    t.f.git(&["update-ref", "refs/remotes/origin/gone", "HEAD"]);
+    let s = t.snapshot().await;
+    let error = t.git.prepare(&s, Transfer::Publish, "origin", &c).await;
+    let error = error.unwrap_err();
+    let stale = error.downcast_ref::<StaleTracking>().unwrap();
+    assert!(!stale.stopped_fetch && stale.branch == "gone");
+    t.execute(untrack("gone", &stale.tip)).await.unwrap();
+    let s = t.snapshot().await;
+    let plan = t.git.prepare(&s, Transfer::Publish, "origin", &c).await;
+    t.execute(Action::Transfer(plan.unwrap())).await.unwrap();
+}
+
+#[tokio::test]
+async fn hook_background_job_neither_delays_the_receipt_nor_is_killed() {
+    let t = Test::new(Fixture::mixed("sha1"));
+    install_hook(
+        &t.f,
+        "post-commit",
+        "#!/bin/sh\n(sleep 6; echo late; touch \"$HOME/finished\") &\n",
+    );
+    let action = approve(&t.git, &t.repo).await;
+    let start = std::time::Instant::now();
+    assert!(t.execute(action).await.unwrap().verified);
+    assert!(start.elapsed().as_secs() < 6, "waited for a background job");
+    let finished = t.f.home().join("finished");
+    assert!(!finished.exists());
+    for _ in 0..1500 {
+        if finished.exists() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("closing the pipe stopped the background job");
+}
+
+#[tokio::test]
+async fn unusable_author_dates_keep_history_blame_and_details_readable() {
+    use arbor_domain::{RepoPath, history::Trace};
+    let t = Test::new(Fixture::new("sha1"));
+    t.f.write("file", "line\n");
+    t.f.git(&["add", "."]);
+    t.f.git(&["commit", "-m", "Base"]);
+    let tree = String::from_utf8(t.f.git(&["rev-parse", "HEAD^{tree}"])).unwrap();
+    let mut parent = String::from_utf8(t.f.git(&["rev-parse", "HEAD"])).unwrap();
+    for author in ["A <a@b> ", "A <a@b> 99999999999999999999 +0000"] {
+        let raw = format!(
+            "tree {tree}parent {parent}author {author}\ncommitter A <a@b> 1700000000 +0000\n\nOdd date\n"
+        );
+        t.f.write(".git/raw-commit", raw);
+        let path = t.f.root.join(".git/raw-commit");
+        parent = String::from_utf8(t.f.git(&[
+            "hash-object",
+            "--literally",
+            "-w",
+            "-t",
+            "commit",
+            path.to_str().unwrap(),
+        ]))
+        .unwrap();
+    }
+    t.f.git(&["update-ref", "refs/heads/main", parent.trim()]);
+    let c = Cancellation::default();
+    let s = t.snapshot().await;
+    let head = s.status.head.as_ref().unwrap().oid().unwrap().clone();
+    let page = t
+        .git
+        .history(&t.repo, std::slice::from_ref(&head), 0, &c)
+        .await
+        .unwrap();
+    assert_eq!(page.len(), 3);
+    assert_eq!(page[1].authored, "Invalid date");
+    for blame in [false, true] {
+        let request = Trace {
+            id: head.clone(),
+            path: RepoPath::new(b"file").unwrap(),
+            blame,
+            offset: 0,
+        };
+        assert_eq!(
+            t.git.trace(&t.repo, request, &c).await.unwrap().rows.len(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn diff_preferences_cannot_drop_headers_or_blank_context() {
+    let t = Test::new(Fixture::new("sha1"));
+    let child = Fixture::new("sha1");
+    child.write("inner", "one\n");
+    child.git(&["add", "."]);
+    child.git(&["commit", "-m", "Inner"]);
+    let source = child.root.to_str().unwrap();
+    t.f.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        source,
+        "sub",
+    ]);
+    t.f.write("file", "one\n\nthree\n");
+    t.f.git(&["add", "."]);
+    t.f.git(&["commit", "-m", "Base"]);
+    t.f.git(&[
+        "-C",
+        "sub",
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "Next",
+    ]);
+    t.f.write("file", "one\n\nfour\n");
+    t.f.git(&["add", "."]);
+    let expected = staged(&t.git, &t.repo).await;
+    assert!(expected.limitation.is_none(), "{:?}", expected.limitation);
+    assert!(expected.text().contains("diff --git a/sub b/sub"));
+    t.f.git(&["config", "diff.suppressBlankEmpty", "true"]);
+    for value in ["log", "diff"] {
+        t.f.git(&["config", "diff.submodule", value]);
+        assert_eq!(staged(&t.git, &t.repo).await, expected);
+        let patch = t.patch("file", Side::Staged).await;
+        assert!(patch.limitation.is_none() && patch.hunks.len() == 1);
+    }
+}
+
+#[tokio::test]
+async fn review_shows_ordinary_files_next_to_a_legacy_encoding() {
+    let t = Test::new(Fixture::mixed("sha1"));
+    t.f.write("legacy.txt", b"caf\xe9\n");
+    t.f.git(&["add", "legacy.txt"]);
+    let review = staged(&t.git, &t.repo).await;
+    let text = review.text();
+    assert!(text.contains("+test capped_delay") && text.contains("legacy.txt"));
+    assert!(text.contains("Not shown · Not UTF-8 text"));
+    assert!(review.limitation.is_some());
+    // The unseen file still needs an explicit look at the review.
+    let blind = Action::CommitIndex {
+        message: "Blind".into(),
+    };
+    let error = t.execute(blind).await.unwrap_err().to_string();
+    assert!(error.contains("Review Staged"), "{error}");
+    let action = approve(&t.git, &t.repo).await;
+    assert!(t.execute(action).await.unwrap().verified);
+    let s = t.snapshot().await;
+    let target = s.status.head.as_ref().unwrap().oid().unwrap().clone();
+    let parent = Some(tip(&s, "refs/heads/main"));
+    let comparison = Comparison::Commit { target, parent };
+    let c = Cancellation::default();
+    let shown = t.git.patch(&t.repo, comparison, &c).await.unwrap();
+    assert!(shown.text().contains("+test capped_delay"));
+}
+
+fn conflict_in(attributes: &str, base: &str, ours: &str, theirs: &str) -> Fixture {
+    let f = Fixture::new("sha1");
+    f.write(".gitattributes", attributes);
+    f.write("file", base);
+    f.git(&["add", "."]);
+    f.git(&["commit", "-m", "Base"]);
+    f.git(&["switch", "-c", "topic"]);
+    f.write("file", theirs);
+    f.git(&["commit", "-am", "Theirs"]);
+    f.git(&["switch", "main"]);
+    f.write("file", ours);
+    f.git(&["commit", "-am", "Ours"]);
+    let merge = f.command().args(["merge", "topic"]).output().unwrap();
+    assert_eq!(merge.status.code(), Some(1));
+    f
+}
+
+async fn conflict_of(t: &Test) -> (Arc<Snapshot>, arbor_domain::Change) {
+    let s = t.snapshot().await;
+    let found = s.status.changes.iter().find(|c| c.side == Side::Conflict);
+    let change = found.unwrap().clone();
+    (s, change)
+}
+
+#[tokio::test]
+async fn line_ending_rules_allow_saving_and_stage_what_git_would() {
+    use arbor_domain::conflict::WholeChoice;
+    let c = Cancellation::default();
+    for (attributes, autocrlf) in [("* text=auto\n", None), ("", Some("input"))] {
+        for whole in [false, true] {
+            let f = conflict_in(attributes, "a\nb\nc\n", "a\nours\nc\n", "a\ntheirs\nc\n");
+            if let Some(value) = autocrlf {
+                f.git(&["config", "core.autocrlf", value]);
+            }
+            let t = Test::new(f);
+            let (s, change) = conflict_of(&t).await;
+            let action = if whole {
+                // Another editor saved Windows line endings.
+                t.f.write("file", "a\r\nmerged\r\nc\r\n");
+                let (s, change) = conflict_of(&t).await;
+                let file = t.git.whole_conflict(&s, &change, &c).await.unwrap();
+                Action::ResolveFile(Arc::new(file), WholeChoice::WorkingFile)
+            } else {
+                let data = t.git.conflict(&s, &change, &c).await.unwrap();
+                // An unrelated file appears after the editor loaded.
+                t.f.write("build.log", "output\n");
+                Action::Resolve(Arc::new(data), "a\nmerged\nc\n".into())
+            };
+            let receipt = if whole {
+                t.execute(action).await
+            } else {
+                t.git.execute(Plan::new(s, action), t.db.clone()).await
+            };
+            assert!(receipt.unwrap().verified);
+            assert_eq!(t.f.git(&["show", ":file"]), b"a\nmerged\nc\n");
+            assert!(t.f.git(&["ls-files", "-u"]).is_empty());
+        }
+    }
+    // A filter could run a program or change anything. Say so up front.
+    let f = conflict_in("file filter=custom\n", "a\n", "b\n", "c\n");
+    let t = Test::new(f);
+    let (s, change) = conflict_of(&t).await;
+    let error = t.git.whole_conflict(&s, &change, &c).await.unwrap_err();
+    assert!(error.to_string().contains("Git filter"), "{error}");
+}
+
+#[tokio::test]
+async fn region_editing_handles_banners_and_open_endings_and_explains_refusals() {
+    let c = Cancellation::default();
+    let banner = "=".repeat(40);
+    let side = |body: &str| format!("{banner}\nArbor-left\n{body}");
+    let t = Test::new(conflict_in("", &side("x"), &side("ours"), &side("theirs")));
+    let (s, change) = conflict_of(&t).await;
+    let data = t.git.conflict(&s, &change, &c).await.unwrap();
+    assert_eq!(data.proposal.regions.len(), 1);
+    let both = data.proposal.render(&["ours\ntheirs\n".into()]).unwrap();
+    assert_eq!(both, side("ours\ntheirs"));
+    t.execute(Action::Resolve(Arc::new(data), both.clone()))
+        .await
+        .unwrap();
+    assert_eq!(t.f.git(&["show", ":file"]), both.as_bytes());
+    for (base, ours, theirs, reason) in [
+        ("x\n", "ours", "theirs\n", "Only one version ends"),
+        ("x\r\n", "ours\r\n", "theirs\r\n", "carriage returns"),
+    ] {
+        let t = Test::new(conflict_in("", base, ours, theirs));
+        let (s, change) = conflict_of(&t).await;
+        let error = t.git.conflict(&s, &change, &c).await.unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+        use arbor_app::{Answer, GitRead, Query};
+        let answer = t.git.read(Query::Conflict(s, change), c.clone()).await;
+        let Answer::WholeConflict(_, _, shown) = answer.unwrap() else {
+            panic!("expected whole-file choices")
+        };
+        assert!(shown.contains(reason));
+    }
 }

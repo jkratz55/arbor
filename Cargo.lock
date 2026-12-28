@@ -84,9 +84,17 @@ dependencies = [
  "arbor-app",
  "arbor-domain",
  "arbor-fixtures",
+ "arbor-volume",
  "blake3",
  "rusqlite",
  "rustix",
+]
+
+[[package]]
+name = "arbor-volume"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

@@ -8,11 +8,15 @@ pub struct Conflict {
     pub disk: String,
     pub stamp: [u8; 32],
     pub proposal: Proposal,
+    pub marker_size: usize,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub struct Proposal {
     pub regions: Vec<Region>,
     pub suffix: String,
+    /// Neither side ends in a newline, but Git needed one before its last
+    /// marker. Drop it again from the finished text.
+    pub trim_end: bool,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub struct Region {
@@ -31,17 +35,38 @@ pub fn labels(op: Operation) -> (&'static str, &'static str) {
     }
 }
 impl Proposal {
-    pub fn parse(text: &str, count: usize) -> Option<Self> {
+    /// One more than any run the inputs contain, so no line of a file can be
+    /// mistaken for a marker.
+    pub fn marker_size(sources: &[String]) -> usize {
+        let mut longest = 0;
+        for text in sources {
+            let (mut last, mut run) = (0, 0);
+            for b in text.bytes() {
+                run = if b == last { run + 1 } else { 1 };
+                last = b;
+                if b"<|=>".contains(&b) {
+                    longest = longest.max(run);
+                }
+            }
+        }
+        (longest + 1).max(15)
+    }
+    pub fn parse(text: &str, count: usize, size: usize) -> Option<Self> {
+        let marker = |c: &str, label: &str| format!("{}{label}\n", c.repeat(size));
+        let start = marker("<", " Arbor-left");
+        let middle = marker("|", " Arbor-base");
+        let split = marker("=", "");
+        let end = marker(">", " Arbor-right");
+        let runs = ["<", "|", "=", ">"].map(|c| c.repeat(size));
+        let clean = |text: &str| !runs.iter().any(|run| text.contains(run));
         let mut regions = Vec::new();
         let mut remaining = text;
         for _ in 0..count {
-            let (prefix, rest) = remaining.split_once("<<<<<<<<<<<<<<< Arbor-left\n")?;
-            let (left, rest) = rest.split_once("||||||||||||||| Arbor-base\n")?;
-            let (base, rest) = rest.split_once("===============\n")?;
-            let (right, rest) = rest.split_once(">>>>>>>>>>>>>>> Arbor-right\n")?;
-            if [prefix, left, base, right].iter().any(|s| {
-                s.contains("Arbor-left") || s.contains("Arbor-base") || s.contains("Arbor-right")
-            }) {
+            let (prefix, rest) = remaining.split_once(&start)?;
+            let (left, rest) = rest.split_once(&middle)?;
+            let (base, rest) = rest.split_once(&split)?;
+            let (right, rest) = rest.split_once(&end)?;
+            if ![prefix, left, base, right].into_iter().all(clean) {
                 return None;
             }
             regions.push(Region {
@@ -52,12 +77,13 @@ impl Proposal {
             });
             remaining = rest;
         }
-        if remaining.contains("Arbor-left") {
+        if !clean(remaining) {
             return None;
         }
         Some(Self {
             regions,
             suffix: remaining.into(),
+            trim_end: false,
         })
     }
     pub fn render(&self, choices: &[String]) -> Option<String> {
@@ -70,6 +96,9 @@ impl Proposal {
             result.push_str(choice)
         }
         result.push_str(&self.suffix);
+        if self.trim_end && result.ends_with('\n') {
+            result.pop();
+        }
         Some(result)
     }
 }
@@ -232,6 +261,17 @@ pub struct WholeConflict {
     pub disk: Option<(u32, Vec<u8>)>,
     pub stamp: [u8; 32],
     pub external_only: bool,
+    /// From the conflict-marker-size attribute.
+    pub marker_size: usize,
+}
+
+/// Look at bytes, since a file in a legacy encoding can keep Git's markers.
+pub fn has_markers(text: &[u8], size: usize) -> bool {
+    text.split(|b| *b == b'\n').any(|line| {
+        line.first().is_some_and(|first| {
+            b"<|=>".contains(first) && line.len() >= size && line[..size].iter().all(|b| b == first)
+        })
+    })
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Version<'a> {
@@ -295,6 +335,30 @@ impl WholeConflict {
 mod decisions_tests {
     use super::*;
     #[test]
+    fn markers_adapt_to_file_contents_and_are_found_in_any_encoding() {
+        let banner = format!("{}\nArbor-left\n", "=".repeat(40));
+        let size = Proposal::marker_size(&[banner.clone(), "<<<".into()]);
+        assert_eq!(size, 41);
+        assert_eq!(Proposal::marker_size(&["a = b\n".into()]), 15);
+        let m = |c: &str| c.repeat(size);
+        let text = format!(
+            "{banner}{} Arbor-left\na\n{} Arbor-base\nb\n{}\nc\n{} Arbor-right\n",
+            m("<"),
+            m("|"),
+            m("="),
+            m(">")
+        );
+        let mut p = Proposal::parse(&text, 1, size).unwrap();
+        assert_eq!(p.regions[0].prefix, banner);
+        assert_eq!(p.render(&["a\n".into()]).unwrap(), format!("{banner}a\n"));
+        p.trim_end = true;
+        assert_eq!(p.render(&["a\n".into()]).unwrap(), format!("{banner}a"));
+        assert!(has_markers(b"caf\xe9\n<<<<<<< HEAD\n", 7));
+        assert!(has_markers(b"=======\r\n", 7) && !has_markers(b"======\n x =======", 7));
+        assert!(has_markers(b"<<< HEAD\n", 3) && !has_markers(b"<<<<<<< HEAD\n", 9));
+    }
+
+    #[test]
     fn context_preserves_independent_lines_and_tracks_edited_line_numbers() {
         let part = |before: &str| Region {
             prefix: before.into(),
@@ -308,6 +372,7 @@ mod decisions_tests {
                 part("bridge\none\ntwo\nthree\nfour\n"),
             ],
             suffix: "tail\nlast".into(),
+            trim_end: false,
         };
         let mut d = Decisions::new(&proposal);
         let c = d.context(&proposal).unwrap();
@@ -350,6 +415,7 @@ mod decisions_tests {
                 base: "x\n".into(),
             }],
             suffix: format!("last\n{big}"),
+            trim_end: false,
         };
         let mut d = Decisions::new(&proposal);
         let c = d.context(&proposal).unwrap();
@@ -374,6 +440,7 @@ mod decisions_tests {
         let p = Proposal {
             regions: vec![part(1), part(2), part(3)],
             suffix: "end\n".into(),
+            trim_end: false,
         };
         let mut d = Decisions::new(&p);
         assert!(d.finish(&p).is_none());

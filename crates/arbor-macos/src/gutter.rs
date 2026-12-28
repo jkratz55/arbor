@@ -290,6 +290,24 @@ pub fn key(view: &NSTextView, event: &NSEvent) -> bool {
     true
 }
 
+/// Put back marks on the same records of an identical patch.
+pub(super) fn restore(view: &NSTextView, records: &[usize]) {
+    let (Some(gutter), Some(layout)) = (state(view), layout_manager(view)) else {
+        return;
+    };
+    let length = view.string().length();
+    let mut marks = BTreeSet::new();
+    for (range, id) in gutter.rows.borrow().iter() {
+        if records.contains(id) {
+            marks.insert(*id);
+            highlight(&layout, length, range, true);
+        }
+    }
+    if marks.len() == records.len() {
+        gutter.marked.replace(Some(marks));
+    }
+}
+
 pub fn toggle(view: &NSTextView) {
     let Some(gutter) = state(view) else { return };
     let rows = gutter.rows.borrow();

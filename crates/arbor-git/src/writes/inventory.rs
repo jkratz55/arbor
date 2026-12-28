@@ -268,6 +268,7 @@ impl Transaction<'_> {
                     Oid::parse(commit.trim_ascii()).as_ref() == Some(id),
                     "Choose the complete commit ID. Tags and abbreviated IDs cannot be used."
                 );
+                self.git.check_blobs(s, None, id, &self.token).await?;
                 if matches!(op, TreeAction::Attach(..)) {
                     ensure!(
                         s.refs
@@ -394,7 +395,7 @@ impl Transaction<'_> {
                     .await?;
                 ensure!(
                     sibling.operation == Operation::Idle
-                        && sibling.status.changes.is_empty()
+                        && sibling.status.clean()
                         && matches!(&sibling.status.head,Some(Head::Attached(_,id)) if Some(id)==item.head.as_ref()),
                     "Worktree must be clean, idle and on the selected branch."
                 );

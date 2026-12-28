@@ -62,7 +62,7 @@ impl Window {
             .iter()
             .enumerate()
             .map(|(i, item)| {
-                let date = timestamp(item.time);
+                let date = item.time.map_or_else(|| "Invalid date".into(), timestamp);
                 let date = date.split_whitespace().next().unwrap_or_default();
                 Row::Record {
                     title: if r.blame {
@@ -207,7 +207,7 @@ impl Panel {
         self.info.setStringValue(&ns(&format!(
             "{}    ·    {}",
             item.author,
-            timestamp(item.time)
+            item.time.map_or_else(|| "Invalid date".into(), timestamp)
         )));
         self.detail.setString(&ns(&format!(
             "{}\n\n{}\n\nLoading commit…",

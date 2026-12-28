@@ -7,13 +7,12 @@ impl Transaction<'_> {
         let tip = head.oid().context("Initial commit required.")?;
         let op = s.operation;
         let mut originals = Vec::new();
+        let mut untracked = None;
         let mut destinations = super::rebase_paths::Destinations::default();
         let starting = matches!(step, Integration::Merge(..) | Integration::Apply(..));
         if starting {
             ensure!(
-                op == Operation::Idle
-                    && matches!(head, Head::Attached(..))
-                    && s.status.changes.is_empty(),
+                op == Operation::Idle && matches!(head, Head::Attached(..)) && s.status.clean(),
                 "Start from a clean, idle branch."
             );
         }
@@ -130,15 +129,38 @@ impl Transaction<'_> {
                             .any(|c| c.side == Side::Unstaged || c.submodule),
                         "Protect unstaged or untracked changes outside Arbor before continuing."
                     );
-                    for c in &s.status.changes {
-                        let expected = if files::vacant(&s.repo, &c.path)? {
+                    // Git also restores the old name of a rename. Status omits
+                    // an ignored file which took that name during the pause.
+                    let paths: std::collections::BTreeSet<_> = s
+                        .status
+                        .changes
+                        .iter()
+                        .flat_map(arbor_domain::Change::affected_paths)
+                        .collect();
+                    // Names with no index entry. Any file there is untracked.
+                    let vacated: std::collections::BTreeSet<_> = s
+                        .status
+                        .changes
+                        .iter()
+                        .filter(|c| c.side == Side::Staged)
+                        .filter_map(|c| match c.code {
+                            b'D' => Some(&c.path),
+                            b'R' => c.original.as_ref(),
+                            _ => None,
+                        })
+                        .collect();
+                    for path in paths {
+                        let expected = if files::vacant(&s.repo, path)? {
                             None
                         } else {
-                            let file = files::Regular::read(&s.repo, &c.path)?;
-                            self.protect_file(&c.path, file.mode, &file.bytes)?;
+                            let file = files::Regular::read(&s.repo, path)?;
+                            self.protect_file(path, file.mode, &file.bytes)?;
+                            if vacated.contains(path) {
+                                untracked.get_or_insert(path);
+                            }
                             Some(file.restore_check(s.index))
                         };
-                        originals.push((&c.path, expected));
+                        originals.push((path, expected));
                     }
                 }
                 vec![command, flag]
@@ -208,7 +230,27 @@ impl Transaction<'_> {
         if approved_tree.is_some() {
             self.token.report_phase("Continuing the operation");
         }
-        let result = self.run(&args, &[]).await;
+        // Repeat the settings that started this rebase. They also decide how
+        // Git treats messages of the picks still to come.
+        let mut git = self.git.clone();
+        let mut session = None;
+        if let Some(plan) = &replay
+            && step != &Integration::Abort
+        {
+            args.splice(0..0, super::rebase::MESSAGE_SETTINGS);
+            if step == &Integration::Continue {
+                let source = s
+                    .sequence_commit
+                    .as_ref()
+                    .context("Missing stopped commit.")?;
+                session = Some(self.replay_message(plan, source).await?);
+                git.editor = session
+                    .as_ref()
+                    .map(|dir| (dir.path().to_owned(), s.repo.git_dir.canonical.clone()));
+            }
+        }
+        let result = self.run_with(&git, &args, &[]).await;
+        drop(session);
         if approved_tree.is_some() {
             self.token.report_phase("Verifying the result");
         }
@@ -407,7 +449,17 @@ impl Transaction<'_> {
             );
             self.verified_head = after.status.head.clone();
         }
-        Ok(format!("{} finished at {}", step.title(), id.short()))
+        let saved = untracked.map_or_else(String::new, |path| {
+            format!(
+                ". Git restored its version of {}. Your untracked file is in View → Recovery",
+                path.display()
+            )
+        });
+        Ok(format!(
+            "{} finished at {}{saved}",
+            step.title(),
+            id.short()
+        ))
     }
 }
 
@@ -447,7 +499,7 @@ impl Runner {
             bail!("Choose an existing local branch first.")
         };
         ensure!(
-            !s.repo.bare && s.operation == Operation::Idle && s.status.changes.is_empty(),
+            !s.repo.bare && s.operation == Operation::Idle && s.status.clean(),
             "Start from a clean, idle branch."
         );
         ensure!(
@@ -496,6 +548,7 @@ impl Runner {
             ChangeKind::Pick => (parent, target),
             ChangeKind::Revert => (target, parent),
         };
+        self.check_blobs(s, Some(base), incoming, token).await?;
         let forecast = self
             .integration_forecast(
                 &s.repo,
@@ -530,9 +583,17 @@ impl Runner {
             "Enter a merge message."
         );
         ensure!(
-            !s.repo.bare && s.operation == Operation::Idle && s.status.changes.is_empty(),
+            !s.repo.bare && s.operation == Operation::Idle && s.status.clean(),
             "A clean working tree is required."
         );
+        // Git refuses to overwrite one hidden edit, then resets every flagged
+        // file as it backs out. Checking only the incoming paths is too narrow.
+        ensure!(
+            s.features.assumed.is_none(),
+            "{}",
+            arbor_domain::Features::ASSUMED
+        );
+        self.check_merge_options(s, token).await?;
         let base = self.fork_point(&s.repo, tip, target, token).await?;
         ensure!(
             &base != target,
@@ -565,6 +626,7 @@ impl Runner {
         };
         let (ours, theirs) = tokio::join!(paths(tip), paths(target));
         let (ours, theirs) = (ours?, theirs?);
+        self.check_blobs(s, Some(&base), target, token).await?;
         let forecast = self
             .integration_forecast(&s.repo, &base, tip, target, token)
             .await?;

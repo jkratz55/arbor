@@ -23,7 +23,7 @@ cargo xtask bundle
 open target/Arbor.app
 ```
 
-The app bundle is locally signed for development. Use `cargo xtask archive` to rebuild it, verify its contents and produce a checked ZIP in `target/`. The command extracts and verifies the archive locally and prints its SHA-256 digest. Run `cargo xtask archive --smoke` on a Mac with a graphical session to launch the freshly extracted copy twice in a private temporary home. It checks the empty library, schema, database integrity, draft retention and signature with write access removed from the test bundle. The test stops only the two processes it starts. Quit all older copies and [back up the full support directory](docs/08-development-release.md#packaging-and-rollback) before upgrading. This build migrates to schema 6. Older builds cannot open that database. For an isolated sample, the following creates a disposable checkout containing two staged files and three unstaged paths, with one file in both groups. The fixture stays in a temporary directory so you can inspect it after quitting.
+The app bundle is locally signed for development. Use `cargo xtask archive` to rebuild it, verify its contents and produce a checked ZIP in `target/`. The command extracts and verifies the archive locally and prints its SHA-256 digest. Run `cargo xtask archive --smoke` on a Mac with a graphical session to launch the freshly extracted copy twice in a private temporary home. It checks the empty library, schema, database integrity, draft retention and signature with write access removed from the test bundle. The test stops only the two processes it starts. Quit all older copies and [back up the full support directory](docs/08-development-release.md#packaging-and-rollback) before upgrading. This build migrates to schema 7. Older builds cannot open that database. For an isolated sample, the following creates a disposable checkout containing two staged files and three unstaged paths, with one file in both groups. The fixture stays in a temporary directory so you can inspect it after quitting.
 
 ```sh
 demo="$(cargo xtask demo)"
@@ -212,6 +212,7 @@ The last command checks that retired text views and their stores contain no text
 | [arbor-app](crates/arbor-app/src) | Commands, ports, request ordering, cancellation, background runtime and watches |
 | [arbor-git](crates/arbor-git/src) | Unix Git adapter, discovery, read models, mutation guards and reconciliation |
 | [arbor-store](crates/arbor-store/src) | SQLite migrations, bookmarks, trust, drafts, journal, locks and recovery copies |
+| [arbor-volume](crates/arbor-volume/src) | The macOS volume identifier behind saved trust, drafts and recovery copies |
 | [arbor-macos](crates/arbor-macos/src) | Rust AppKit windows, menus, controls, text, drawing and native test harness |
 | [arbor-fixtures](crates/arbor-fixtures/src) and [tests](tests) | Disposable repositories, rebase editor tests and scale measurements |
 | [xtask](xtask/src) and [packaging](packaging) | Local bundle, icon, third-party notices and separate distribution workflow |

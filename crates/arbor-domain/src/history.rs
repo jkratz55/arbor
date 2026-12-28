@@ -307,7 +307,8 @@ pub struct Trace {
 pub struct Attribution {
     pub id: Oid,
     pub author: String,
-    pub time: i64,
+    /// Absent when Git cannot read the author date.
+    pub time: Option<i64>,
     pub text: String,
     pub original_line: Option<usize>,
     pub boundary: bool,

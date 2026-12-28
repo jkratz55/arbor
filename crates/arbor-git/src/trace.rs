@@ -57,7 +57,7 @@ impl Runner {
                     let mut next = || fields.next().context("Missing file history field");
                     Ok(Attribution {
                         id: Oid::parse(next()?).context("Invalid history ID")?,
-                        time: number(next()?)?,
+                        time: number(next()?).ok(),
                         author: limited(next()?),
                         text: limited(next()?),
                         original_line: None,
@@ -112,14 +112,14 @@ fn parse_blame(data: &[u8], offset: usize) -> Result<Vec<Attribution>> {
                 author = Some(limited(name))
             }
             if let Some(date) = field.strip_prefix(b"author-time ") {
-                time = Some(number(date)?)
+                time = number(date).ok()
             }
             boundary |= field == b"boundary";
         };
         records.push(Attribution {
             id,
             author: author.context("Missing blame author")?,
-            time: time.context("Missing blame date")?,
+            time,
             text,
             original_line: Some(source),
             boundary,

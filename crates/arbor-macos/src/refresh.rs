@@ -39,24 +39,27 @@ impl Window {
     }
 }
 
-fn freeze(root: &NSView) {
-    if let Some(button) = root.downcast_ref::<NSButton>()
-        && button.tag() > 0
+type Frozen = Vec<(Retained<NSControl>, Option<Retained<NSColor>>)>;
+fn freeze(root: &NSView, frozen: &mut Frozen) {
+    let button = root
+        .downcast_ref::<NSButton>()
+        .filter(|button| button.tag() > 0);
+    if let Some(control) = root.downcast_ref::<NSControl>()
+        && control.isEnabled()
+        && (button.is_some()
+            || root.downcast_ref::<NSSegmentedControl>().is_some()
+            || root.downcast_ref::<NSTableView>().is_some()
+            || root.downcast_ref::<NSSearchField>().is_some())
     {
-        button.setEnabled(false);
+        let color = button.and_then(|button| button.bezelColor());
+        control.setEnabled(false);
+        frozen.push((objc2::Message::retain(control), color));
+    }
+    if let Some(button) = button {
         button.setBezelColor(None);
     }
-    if let Some(mode) = root.downcast_ref::<NSSegmentedControl>() {
-        mode.setEnabled(false);
-    }
-    if let Some(table) = root.downcast_ref::<NSTableView>() {
-        table.setEnabled(false);
-    }
-    if let Some(search) = root.downcast_ref::<NSSearchField>() {
-        search.setEnabled(false);
-    }
     for child in root.subviews().iter() {
-        freeze(&child);
+        freeze(&child, frozen);
     }
 }
 fn preview_rows(list: &List, changes: &[arbor_domain::Change]) {
@@ -160,7 +163,7 @@ impl Window {
         if let Some(old) = self.stale_banner.take() {
             old.removeFromSuperview();
         }
-        freeze(&root);
+        freeze(&root, &mut self.frozen);
         self.work.compose.submitted = None;
         self.work.review_required |= self.work.review;
         self.work.review = false;
@@ -222,6 +225,16 @@ impl Window {
         refresh.setBezelColor(Some(&accent()));
         refresh.setAccessibilityLabel(Some(&ns(&format!("Refresh checkout. {error}"))));
         self.stale_banner = Some(bar);
+    }
+    /// Undo the freeze for a view that outlived the failed read.
+    pub(super) fn thaw(&mut self) {
+        for (control, color) in self.frozen.drain(..) {
+            control.setEnabled(true);
+            if let Some(button) = control.downcast_ref::<NSButton>() {
+                button.setBezelColor(color.as_deref());
+            }
+        }
+        self.status_summary();
     }
     pub fn check_for_changes(&mut self) {
         if self.checkout.is_some() && self.session.changed() {
@@ -381,6 +394,22 @@ impl Window {
             536 => {
                 assert!(self.work.review && self.work.patch.is_some());
                 assert!(!self.work.review_required && self.allowed(COMMIT));
+                // Keep typing while another process changes the index.
+                let subject = self.work.compose.subject.clone().unwrap();
+                self.window.makeFirstResponder(Some(&subject));
+                let editor = self
+                    .window
+                    .firstResponder()
+                    .and_then(|r| r.downcast::<NSTextView>().ok())
+                    .unwrap();
+                let end = editor.string().length();
+                editor.setSelectedRange(NSRange::new(end, 0));
+                // SAFETY: an in-bounds insertion into this main-thread field editor.
+                unsafe {
+                    editor.insertText_replacementRange(ns_string!(" kept"), NSRange::new(end, 0));
+                }
+                self.sample_message(true);
+                assert!(self.window.undoManager().unwrap().canUndo());
                 signal("stage");
             }
             537 => {
@@ -394,6 +423,14 @@ impl Window {
                 if self.work.patch.is_none() {
                     return;
                 }
+                let pane = self.active_pane();
+                let caret = draft.len() + " kept".len();
+                assert!(
+                    matches!(pane, Some(focus::Pane::Summary(_, r)) if r.location == caret),
+                    "the refresh moved the keyboard"
+                );
+                // The old entries describe a field that no longer exists.
+                assert!(!self.window.undoManager().unwrap().canUndo());
                 assert!(self.work.review_required && !self.allowed(COMMIT));
                 assert!(!self.work.compose.commit.as_ref().unwrap().isEnabled());
                 self.command(COMMIT);

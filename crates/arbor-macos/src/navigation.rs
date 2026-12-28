@@ -252,6 +252,44 @@ impl Window {
             self.restore_pane(target.focus);
         }
     }
+    /// Redraw for a newer snapshot without moving the reader or the keyboard.
+    /// Builds and editors can change the checkout every second.
+    pub(super) fn show_update(&mut self, s: Arc<Snapshot>) {
+        // After a commit the list, not the emptied summary, takes the keyboard.
+        let focus = (!self.work.focus_edits)
+            .then(|| self.active_pane())
+            .flatten();
+        let files = self
+            .files
+            .as_ref()
+            .filter(|_| !self.work.history)
+            .and_then(|list| {
+                Viewport::capture(&list.table, |i| {
+                    let change = self.work.rows.get(i)?.as_ref()?;
+                    Some((change.side, change.path.clone()))
+                })
+            });
+        let place = self.diff_position(false).map(|mut anchor| {
+            anchor.marks = self.detail.as_deref().and_then(gutter::selected);
+            anchor
+        });
+        self.show_changes(s);
+        if !self.work.history {
+            self.selection_changed();
+            if let Some(port) = files
+                && let Some(list) = &self.files
+                && let Some(i) = self.work.rows.iter().position(|row| {
+                    row.as_ref()
+                        .is_some_and(|c| (c.side, &c.path) == (port.key.0, &port.key.1))
+                })
+            {
+                port.apply(&list.table, i);
+            }
+        }
+        // Used only if the same comparison loads again with the same bytes.
+        self.work.anchor = place;
+        self.restore_pane(focus);
+    }
     pub fn remember(&mut self) {
         let point = self.location();
         if self.work.back.last() != Some(&point) {
@@ -349,7 +387,7 @@ impl Window {
         {
             return false;
         }
-        let clean = s.status.changes.is_empty();
+        let clean = s.status.clean();
         let idle = s.operation == Operation::Idle;
         let ready = idle && !s.repo.bare;
         let staged = s.status.changes.iter().any(|c| c.side == Side::Staged);
@@ -524,9 +562,18 @@ impl Window {
         match tag {
             SHOW_FOLDER => {
                 if let Some(repo) = &self.checkout {
-                    let path = ns(&repo.root.canonical.to_string_lossy());
-                    let url = objc2_foundation::NSURL::fileURLWithPath(&path);
-                    NSWorkspace::sharedWorkspace().openURL(&url);
+                    // Select the folder. Opening it would launch a checkout
+                    // whose name and contents make it an application.
+                    if !repo.root.canonical.to_str().is_some_and(|p| {
+                        NSWorkspace::sharedWorkspace()
+                            .selectFile_inFileViewerRootedAtPath(Some(&ns(p)), ns_string!(""))
+                    }) {
+                        ask(
+                            "Cannot show the folder",
+                            "The location may have moved or be unavailable.",
+                            &["OK"],
+                        );
+                    }
                 }
             }
             OTHER_SIDE => {

@@ -11,7 +11,26 @@ pub fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
 }
 pub fn ns(s: &str) -> Retained<NSString> {
+    // Foundation drops a leading byte order mark when it decodes UTF-8. The
+    // conflict editor saves this text, so decode behind a character and cut it.
+    if s.starts_with('\u{feff}') {
+        return NSString::from_str(&format!("x{s}")).substringFromIndex(1);
+    }
     NSString::from_str(s)
+}
+#[test]
+fn native_strings_keep_every_byte_order_mark() {
+    for text in [
+        "",
+        "\u{feff}",
+        "\u{feff}\u{feff}a",
+        "\u{feff}using é🔖;\n",
+        "a\u{feff}",
+    ] {
+        let native = ns(text);
+        assert_eq!(native.to_string(), text);
+        assert_eq!(native.length(), text.encode_utf16().count());
+    }
 }
 pub fn mt() -> MainThreadMarker {
     MainThreadMarker::new().expect("AppKit main thread")

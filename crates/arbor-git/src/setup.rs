@@ -269,6 +269,10 @@ impl Runner {
             "--progress",
             "--no-recurse-submodules",
             "--no-checkout",
+            // Later checks and Push expect this name, whatever the user's
+            // clone.defaultRemoteName says.
+            "--origin",
+            "origin",
         ];
         if !branch.is_empty() {
             args.extend(["--branch", branch]);

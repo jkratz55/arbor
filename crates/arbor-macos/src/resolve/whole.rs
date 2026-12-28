@@ -59,7 +59,12 @@ pub(super) fn confirm(path: &str, old: &[u8], new: &[u8]) -> bool {
 }
 
 impl Window {
-    fn choose_file(&self, s: &Snapshot, file: &WholeConflict) -> Option<(WholeChoice, String)> {
+    fn choose_file(
+        &self,
+        s: &Snapshot,
+        file: &WholeConflict,
+        reason: &str,
+    ) -> Option<(WholeChoice, String)> {
         let (a, b) = labels(s.operation);
         let path = file.change.path.display();
         let mut options = vec![match file.working() {
@@ -76,11 +81,11 @@ impl Window {
         let panel = NSAlert::new(mt());
         panel.setMessageText(&ns(&format!("Resolve {path}")));
         let help = if file.external_only {
-            "This path uses a custom merge driver. Resolve externally, refresh Arbor and review the result on disk."
+            "Resolve externally, refresh Arbor and review the result on disk."
         } else {
-            "Choose a complete version. Review it against the working file before staging."
+            "Separate regions cannot be edited here. One complete version replaces the other, including its edits elsewhere in the file. To combine them, cancel and use View → Open Conflict in Merge App."
         };
-        panel.setInformativeText(&ns(help));
+        panel.setInformativeText(&ns(&format!("{reason} {help}")));
         let area = view(rect(0., 0., 780., 332.));
         fill(&area, &NSColor::windowBackgroundColor());
         let arbor_domain::Modes::Conflict(modes) = file.change.modes else {
@@ -167,7 +172,7 @@ impl Window {
             .nth(field.indexOfSelectedItem() as usize)
     }
 
-    pub fn resolve_file(&mut self, s: Arc<Snapshot>, file: Arc<WholeConflict>) {
+    pub fn resolve_file(&mut self, s: Arc<Snapshot>, file: Arc<WholeConflict>, reason: &str) {
         if self.snapshot.as_ref() != Some(&s)
             || !self.conflict_selected(&file.change)
             || self.session.pending(Slot::Write)
@@ -175,14 +180,13 @@ impl Window {
             return;
         }
         let path = file.change.path.display();
-        let Some((choice, description)) = self.choose_file(&s, &file) else {
+        let Some((choice, description)) = self.choose_file(&s, &file, reason) else {
             return;
         };
         let candidate = file.version(choice);
         if let Some(v) = candidate
-            && let Ok(text) = std::str::from_utf8(v.bytes)
-            && !text.contains('\0')
-            && !markers_ok(text)
+            && !v.bytes.contains(&0)
+            && !markers_ok(v.bytes, file.marker_size)
         {
             return;
         }

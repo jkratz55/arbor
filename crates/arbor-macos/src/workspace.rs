@@ -146,6 +146,7 @@ impl Window {
         self.work.headers.clear();
         self.work.clear_patch();
         self.selected = -1;
+        self.frozen.clear();
         let v = self.canvas();
         fill(&v, &NSColor::windowBackgroundColor());
         let size = v.bounds().size;
@@ -821,6 +822,8 @@ impl Window {
                 format!("{:?} in progress", s.operation)
             } else if self.work.compose.moved().is_some() {
                 "Branch moved · Review earlier draft before committing".into()
+            } else if s.status.untracked_unknown {
+                "Untracked files not listed · Some actions unavailable".into()
             } else if s.features.assumed.is_some() {
                 "Git may hide local edits".into()
             } else {

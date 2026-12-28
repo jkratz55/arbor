@@ -61,8 +61,17 @@ pub(super) fn choice_panel(
         rect(0., 0., 480., 32.),
         false,
     );
-    for row in options {
-        field.addItemWithTitle(&ns(row))
+    // NSPopUpButton searches every existing title on each addition, and drops
+    // an earlier duplicate. That is slow for many refs and shifts the choice.
+    if let Some(menu) = field.menu() {
+        for row in options {
+            let item = NSMenuItem::new(mt());
+            item.setTitle(&ns(row));
+            menu.addItem(&item);
+        }
+    }
+    if !options.is_empty() {
+        field.selectItemAtIndex(0);
     }
     panel.setAccessoryView(Some(&field));
     panel.addButtonWithTitle(ns_string!("Cancel"));
@@ -174,21 +183,25 @@ impl Window {
         }
     }
     pub fn composing_message(&self) -> bool {
-        !self.work.review && self.composing() && self.commit_key_context()
+        self.composing() && self.composer_focused()
     }
 
+    /// Review accepts the Commit shortcut from anywhere in the window.
     pub fn commit_key_context(&self) -> bool {
+        self.work.review || self.composer_focused()
+    }
+
+    fn composer_focused(&self) -> bool {
         let d = &self.work.compose;
-        self.work.review
-            || self.window.firstResponder().is_some_and(|r| {
-                d.subject
+        self.window.firstResponder().is_some_and(|r| {
+            d.subject
+                .as_ref()
+                .and_then(|f| f.currentEditor())
+                .is_some_and(|e| std::ptr::eq(&*e as &NSResponder, &*r))
+                || d.body
                     .as_ref()
-                    .and_then(|f| f.currentEditor())
-                    .is_some_and(|e| std::ptr::eq(&*e as &NSResponder, &*r))
-                    || d.body
-                        .as_ref()
-                        .is_some_and(|body| std::ptr::eq(&**body as &NSResponder, &*r))
-            })
+                    .is_some_and(|body| std::ptr::eq(&**body as &NSResponder, &*r))
+        })
     }
     pub fn load_message(&mut self, saved: arbor_app::drafts::Save) {
         let d = &mut self.work.compose;
@@ -277,9 +290,11 @@ impl Window {
             if d.submitted.take() == Some(d.revision) {
                 self.work.focus_edits = true;
                 if let Some(subject) = &d.subject {
+                    composer::forget_undo(subject);
                     subject.setStringValue(ns_string!(""))
                 }
                 if let Some(body) = &d.body {
+                    composer::forget_undo(body);
                     body.setString(ns_string!(""))
                 }
                 self.save_message();
@@ -671,10 +686,7 @@ impl Window {
             "Branch name",
             "Continue",
         ) {
-            let clean = self
-                .snapshot
-                .as_ref()
-                .is_some_and(|s| s.status.changes.is_empty());
+            let clean = self.snapshot.as_ref().is_some_and(|s| s.status.clean());
             let choice = ask(
                 "Create branch?",
                 &format!(

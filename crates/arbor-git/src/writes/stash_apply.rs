@@ -37,7 +37,7 @@ impl Runner {
     ) -> Result<StashApply> {
         verify(&s.repo)?;
         ensure!(
-            !s.repo.bare && s.operation == Operation::Idle && s.status.changes.is_empty(),
+            !s.repo.bare && s.operation == Operation::Idle && s.status.clean(),
             "Save or commit current changes before applying a stash."
         );
         let head = s

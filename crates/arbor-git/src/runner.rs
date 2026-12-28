@@ -31,6 +31,65 @@ impl std::fmt::Display for Limit {
     }
 }
 impl std::error::Error for Limit {}
+
+/// A read ran out of time. A caller may still have a useful partial view.
+#[derive(Debug)]
+pub(crate) struct Timeout;
+impl std::fmt::Display for Timeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Git read timed out. Refresh to try again.")
+    }
+}
+impl std::error::Error for Timeout {}
+
+/// Git keeps a branch and a folder of branches from sharing a name. Carries
+/// only the two ref names, which Git printed in a fixed local message.
+#[derive(Debug)]
+pub(crate) struct RefBlocked {
+    pub existing: String,
+}
+impl RefBlocked {
+    fn find(diagnostics: &str) -> Option<Self> {
+        let (before, _) = diagnostics.split_once("' exists; cannot create 'refs/")?;
+        let (_, existing) = before.rsplit_once('\'')?;
+        existing.starts_with("refs/").then(|| Self {
+            existing: existing.to_owned(),
+        })
+    }
+}
+impl std::fmt::Display for RefBlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} blocks another ref with the same prefix.",
+            arbor_domain::display_bytes(self.existing.as_bytes())
+        )
+    }
+}
+impl std::error::Error for RefBlocked {}
+
+/// Every read can be canceled. These only bound one nobody is watching.
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    pub local: Duration,
+    /// Walks whose cost grows with the checkout or the whole history.
+    pub scan: Duration,
+    /// Long enough to answer a credential prompt or touch a hardware key.
+    pub network: Duration,
+}
+impl Limits {
+    fn of(self, words: &[impl AsRef<OsStr>]) -> Duration {
+        let word = |i: usize| words.get(i).and_then(|w| w.as_ref().to_str());
+        match word(0) {
+            Some("ls-remote") if word(1) != Some("--get-url") => self.network,
+            Some(
+                "status" | "ls-files" | "log" | "rev-list" | "blame" | "merge-tree" | "diff"
+                | "diff-tree",
+            ) => self.scan,
+            _ => self.local,
+        }
+    }
+}
 pub(crate) const MIB: usize = 1024 * 1024;
 pub(crate) struct Output {
     pub bytes: Vec<u8>,
@@ -42,6 +101,9 @@ impl Output {
         if self.code != Some(0) {
             // Arbitrary diagnostics can contain credentials or hook output.
             let hint = String::from_utf8_lossy(&self.diagnostics);
+            if let Some(blocked) = RefBlocked::find(&hint) {
+                return Err(blocked.into());
+            }
             let cause = if hint.contains("dubious ownership") {
                 "Repository ownership is unsafe. Check ownership before opening."
             } else if hint.contains("index.lock") {
@@ -122,6 +184,9 @@ pub struct Runner {
     forecast_objects: Option<(PathBuf, PathBuf)>,
     home: PathBuf,
     pub(crate) history_order: Arc<crate::history::order::Cache>,
+    pub(crate) limits: Limits,
+    /// Checkouts whose untracked files could not be listed in time.
+    pub(crate) untracked: Arc<crate::status::Skipped>,
     slots: Arc<Semaphore>,
     background: Arc<Semaphore>,
     leases: Vec<Arc<Lease>>,
@@ -229,10 +294,97 @@ enum Destination<'a> {
     Streaming(usize, Consumer<'a>),
 }
 
+/// Git exports --literal-pathspecs to every descendant. A hook which selects
+/// files with a pattern would then match nothing and pass, and Git's own stash
+/// cleanup fails after its reset. Limit it to commands which receive raw
+/// repository paths from Arbor, never to one that runs a commit or push hook.
+fn takes_paths(verb: Option<&str>) -> bool {
+    matches!(
+        verb,
+        Some(
+            "add"
+                | "blame"
+                | "diff"
+                | "diff-tree"
+                | "log"
+                | "ls-files"
+                | "ls-tree"
+                | "restore"
+                | "rev-list"
+        )
+    )
+}
+
+/// The command and its own arguments, after any options for Git itself.
+fn subcommand<T: AsRef<OsStr>>(args: &[T]) -> &[T] {
+    let mut start = 0;
+    while let Some(word) = args.get(start) {
+        match word.as_ref().to_str() {
+            Some("-c" | "--work-tree") => start += 2,
+            Some(option) if option.starts_with('-') => start += 1,
+            _ => break,
+        }
+    }
+    args.get(start..).unwrap_or_default()
+}
+
+/// Interrupt like Ctrl-C first. Hook managers restore edits they set aside
+/// on SIGINT, often after Git itself has exited, and may ignore SIGTERM.
+const STOP: [(Signal, Duration); 2] = [
+    (Signal::SIGINT, Duration::from_secs(5)),
+    (Signal::SIGTERM, Duration::from_secs(2)),
+];
+
+/// Wait for the whole process group, not just Git. Keep draining both pipes
+/// while it winds down, since a closed one can kill a hook as it reports.
+async fn stop_writer(
+    io: &mut (impl Future + Unpin),
+    mut finished: bool,
+    group: Pid,
+    steps: [(Signal, Duration); 2],
+) {
+    for (signal, grace) in steps {
+        let _ = killpg(group, signal);
+        let quiet = tokio::time::timeout(grace, async {
+            if !finished {
+                let _ = (&mut *io).await;
+                finished = true;
+            }
+            // An error means no process remains that a signal could reach.
+            while killpg(group, None).is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        if quiet.is_ok() {
+            return;
+        }
+    }
+    let _ = killpg(group, Signal::SIGKILL);
+}
+
+/// Once Git has exited, only a process it left behind can hold a pipe open.
+/// Everything Git wrote is already buffered, so stop after a short silence.
+async fn abandoned(mut exited: tokio::sync::watch::Receiver<Option<tokio::time::Instant>>) {
+    const SILENCE: Duration = Duration::from_millis(250);
+    const TOTAL: Duration = Duration::from_secs(2);
+    let when = exited
+        .wait_for(Option::is_some)
+        .await
+        .ok()
+        .and_then(|value| *value);
+    let Some(when) = when else {
+        return std::future::pending().await;
+    };
+    let silence = tokio::time::Instant::now() + SILENCE;
+    tokio::time::sleep_until(silence.min(when + TOTAL)).await;
+}
+
 async fn drain(
-    mut reader: impl AsyncRead + Unpin,
+    mut reader: impl AsyncRead + Unpin + Send + 'static,
     mut output: Destination<'_>,
     token: Option<&Cancellation>,
+    exited: tokio::sync::watch::Receiver<Option<tokio::time::Instant>>,
 ) -> std::io::Result<(Vec<u8>, bool)> {
     let mut buf = vec![0; 16384];
     let mut bytes = Vec::new();
@@ -242,7 +394,16 @@ async fn drain(
         Destination::Buffered(n) | Destination::Transfer(n, _) | Destination::Streaming(n, _) => n,
     };
     loop {
-        let n = reader.read(&mut buf).await?;
+        let n = tokio::select! { biased;
+            n = reader.read(&mut buf) => n?,
+            _ = abandoned(exited.clone()) => {
+                // Closing the pipe could kill a hook's background job.
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
+                });
+                break;
+            }
+        };
         if n == 0 {
             break;
         }
@@ -281,6 +442,12 @@ impl Runner {
             forecast_objects: None,
             home,
             history_order: Arc::default(),
+            limits: Limits {
+                local: Duration::from_secs(15),
+                scan: Duration::from_secs(60),
+                network: Duration::from_secs(300),
+            },
+            untracked: Arc::default(),
             slots: Arc::new(Semaphore::new(4)),
             background: Arc::new(Semaphore::new(3)),
             leases: Vec::new(),
@@ -416,6 +583,26 @@ impl Runner {
             Input::Bytes(&[]),
             token,
             Destination::Streaming(32 * MIB, consumer),
+            true,
+        )
+        .await?
+        .success()?;
+        Ok(())
+    }
+    /// The consumer keeps a bounded preview. Discard the rest as it arrives.
+    pub(super) async fn stream_patch(
+        &self,
+        root: &Path,
+        args: &[impl AsRef<OsStr>],
+        token: &Cancellation,
+        consumer: Consumer<'_>,
+    ) -> Result<()> {
+        self.run_to(
+            root,
+            args,
+            Input::Bytes(&[]),
+            token,
+            Destination::Streaming(usize::MAX, consumer),
             true,
         )
         .await?
@@ -644,13 +831,10 @@ impl Runner {
                 "core.splitIndex=false",
             ]);
         }
-        if args.get(1).is_some_and(|arg| arg.as_ref() == "--continue")
-            && args.first().is_some_and(|arg| {
-                matches!(
-                    arg.as_ref().to_str(),
-                    Some("merge" | "revert" | "cherry-pick" | "rebase")
-                )
-            })
+        let words = subcommand(args);
+        let verb = words.first().and_then(|arg| arg.as_ref().to_str());
+        if words.get(1).is_some_and(|arg| arg.as_ref() == "--continue")
+            && matches!(verb, Some("merge" | "revert" | "cherry-pick" | "rebase"))
         {
             cmd.env("GIT_EDITOR", "true");
         }
@@ -686,8 +870,7 @@ impl Runner {
                 }
             }
         }
-        // Stash builds internal pathspecs for its own cleanup. We never pass paths to it.
-        if !args.first().is_some_and(|arg| arg.as_ref() == "stash") {
+        if takes_paths(verb) {
             cmd.arg("--literal-pathspecs");
         }
         cmd.args([
@@ -698,7 +881,6 @@ impl Runner {
             "-c",
             "submodule.recurse=false",
         ]);
-        let verb = args.first().and_then(|arg| arg.as_ref().to_str());
         // Some hosts let Git guess an identity from the account and hostname.
         if matches!(root, WorkingDirectory::Setup(_))
             && matches!(
@@ -723,6 +905,16 @@ impl Runner {
         ) {
             cmd.args(["-c", "user.useConfigOnly=true"]);
         }
+        // A preference for submodule logs drops file headers, and its diff
+        // form runs commands configured by the nested repository.
+        if matches!(verb, Some("diff" | "diff-tree")) {
+            cmd.args([
+                "-c",
+                "diff.submodule=short",
+                "-c",
+                "diff.suppressBlankEmpty=false",
+            ]);
+        }
         // Apple's Git can compose command-line strings even with literal
         // pathspecs. These bytes already came from Git, including old trees
         // created with a different precomposeUnicode setting. Keep the
@@ -746,10 +938,10 @@ impl Runner {
         {
             cmd.args(["-c", "core.precomposeUnicode=false"]);
         }
-        if verb == Some("stash") && args.get(1).is_some_and(|v| v.as_ref() == "list") {
+        if verb == Some("stash") && words.get(1).is_some_and(|v| v.as_ref() == "list") {
             cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
         }
-        if verb == Some("stash") && args.get(1).is_some_and(|v| v.as_ref() == "apply") {
+        if verb == Some("stash") && words.get(1).is_some_and(|v| v.as_ref() == "apply") {
             // Do not implicitly restore the index through a Git preference.
             cmd.args(["-c", "stash.index=false"])
                 .env("GIT_NO_REPLACE_OBJECTS", "1");
@@ -773,7 +965,7 @@ impl Runner {
             crate::setup::endpoint(url, self.isolated)?;
             let https = url.starts_with("https://");
             let resolve_only = verb == Some("ls-remote")
-                && args.get(1).is_some_and(|arg| arg.as_ref() == "--get-url");
+                && words.get(1).is_some_and(|arg| arg.as_ref() == "--get-url");
             if !resolve_only {
                 cmd.env(
                     "GIT_ALLOW_PROTOCOL",
@@ -802,6 +994,9 @@ impl Runner {
         cmd.args(args);
         let leases = if read_only { &[][..] } else { &self.leases[..] };
         child_lease::install(&mut cmd, leases)?;
+        if !read_only {
+            child_lease::accept_interrupt(&mut cmd);
+        }
         ensure!(!token.canceled(), "Canceled");
         let pipe = input.prepare(&mut cmd)?;
         let mut child = cmd
@@ -816,31 +1011,35 @@ impl Runner {
         };
         let stdout = child.stdout.take().context("Git stdout unavailable")?;
         let stderr = child.stderr.take().context("Git stderr unavailable")?;
-        let progress = args
-            .first()
-            .is_some_and(|v| matches!(v.as_ref().to_str(), Some("clone" | "fetch" | "push")))
-            .then_some(token);
-        let io = async {
+        let progress = matches!(verb, Some("clone" | "fetch" | "push")).then_some(token);
+        let mut io = Box::pin(async {
             let exited = tokio::sync::Notify::new();
+            let (done, finished) = tokio::sync::watch::channel(None);
             let send = input.send(stdin, probe, &exited);
             let wait = async {
                 #[cfg(test)]
                 termination::stop_at_marker(&mut child, verb).await;
                 let status = child.wait().await;
                 exited.notify_one();
+                done.send_replace(Some(tokio::time::Instant::now()));
                 status
             };
             tokio::try_join!(
                 send,
-                drain(stdout, output, None),
-                drain(stderr, Destination::Buffered(65536), progress),
+                drain(stdout, output, None, finished.clone()),
+                drain(
+                    stderr,
+                    Destination::Buffered(65536),
+                    progress,
+                    finished.clone()
+                ),
                 wait
             )
-        };
+        });
         let outcome = tokio::select! {
-            output=io=>Some(output),
+            output=&mut io=>Some(output),
             _=token.wait()=>None,
-            _=tokio::time::sleep(Duration::from_secs(15)),if read_only=>None,
+            _=tokio::time::sleep(self.limits.of(words)),if read_only=>None,
         };
         if let Some(Ok((refused, (bytes, truncated), (diagnostics, _), status))) = outcome {
             writer.reaped();
@@ -855,9 +1054,14 @@ impl Runner {
             });
         }
         // This command owns a fresh process group, including spawned helpers.
-        let _ = killpg(group, Signal::SIGTERM);
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        let _ = killpg(group, Signal::SIGKILL);
+        if read_only {
+            let _ = killpg(group, Signal::SIGTERM);
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = killpg(group, Signal::SIGKILL);
+        } else {
+            stop_writer(&mut io, outcome.is_some(), group, STOP).await;
+        }
+        drop(io);
         if child.wait().await.is_ok() {
             writer.reaped();
         }
@@ -867,7 +1071,7 @@ impl Runner {
         if token.canceled() {
             bail!("Canceled")
         }
-        bail!("Git read timed out. Refresh to try again.")
+        Err(Timeout.into())
     }
 
     pub async fn version(&self, token: &Cancellation) -> Result<String> {
@@ -1195,6 +1399,97 @@ esac"#,
             assert!(text.contains(hint), "{text}");
             assert!(!text.contains("secret") && !text.contains("private-message"));
         }
+    }
+
+    #[test]
+    fn literal_pathspecs_never_reach_a_command_that_runs_hooks() {
+        let verb = |args: &'static [&str]| subcommand(args).first().copied();
+        for args in [
+            &["add", "-A", "--pathspec-from-file=-"][..],
+            &["restore", "--staged", "--pathspec-from-file=-"],
+            &[
+                "--work-tree",
+                "/tmp/add",
+                "restore",
+                "--worktree",
+                "--",
+                "x",
+            ],
+            &["--no-replace-objects", "ls-tree", "-rz", "HEAD"],
+            &["ls-files", "-u", "-z", "--", "x"],
+            &["rev-list", "--stdin", "--", "x"],
+        ] {
+            assert!(takes_paths(verb(args)), "{args:?}");
+        }
+        for args in [
+            &["-c", "core.commentChar=#", "rebase", "-i", "add"][..],
+            &["commit", "-F", "-"],
+            &["merge", "--no-ff", "-m", "add", "topic"],
+            &["cherry-pick", "--continue"],
+            &["revert", "--no-edit", "HEAD"],
+            &["push", "--", "origin", "main"],
+            &["switch", "diff"],
+            &["worktree", "add", "--", "../peer", "main"],
+            &["remote", "add", "origin", "url"],
+            &["stash", "push"],
+            &["update-index", "-z", "--index-info"],
+            &["update-ref", "refs/heads/log", "HEAD"],
+            &["hook", "run", "post-checkout"],
+            &[],
+        ] {
+            assert!(!takes_paths(verb(args)), "{args:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_a_writer_escalates_only_after_each_grace_period() {
+        use std::os::unix::process::ExitStatusExt;
+        let ms = Duration::from_millis;
+        // Only a step that must run out gets a short limit. Others return
+        // early, so a busy machine cannot turn a clean exit into a kill.
+        let long = Duration::from_secs(30);
+        for (trap, signal, interrupt, terminate) in [
+            ("trap 'sleep 0.2; exit 0' INT", None, long, long),
+            ("trap '' INT; trap 'exit 0' TERM", None, ms(200), long),
+            ("trap '' INT TERM", Some(9), ms(200), ms(200)),
+        ] {
+            let mut command = Command::new("/bin/sh");
+            command
+                .args([
+                    "-c",
+                    &format!("{trap}; echo ready; while :; do sleep 0.02; done"),
+                ])
+                .stdout(Stdio::piped())
+                .process_group(0)
+                .kill_on_drop(true);
+            child_lease::accept_interrupt(&mut command);
+            let mut child = command.spawn().unwrap();
+            let group = Pid::from_raw(child.id().unwrap() as i32);
+            let mut stdout = child.stdout.take().unwrap();
+            assert_eq!(stdout.read(&mut [0; 16]).await.unwrap(), 6);
+            let mut io = Box::pin(child.wait());
+            stop_writer(
+                &mut io,
+                false,
+                group,
+                [(Signal::SIGINT, interrupt), (Signal::SIGTERM, terminate)],
+            )
+            .await;
+            drop(io);
+            assert_eq!(child.wait().await.unwrap().signal(), signal, "{trap}");
+        }
+    }
+
+    #[test]
+    fn network_lookups_and_history_walks_outlast_an_ordinary_read() {
+        let limits = Runner::new("/git".into(), "/home".into()).unwrap().limits;
+        let of = |args: &'static [&str]| limits.of(subcommand(args));
+        assert_eq!(of(&["ls-remote", "--refs", "--", "url"]), limits.network);
+        assert_eq!(of(&["ls-remote", "--get-url", "--", "url"]), limits.local);
+        assert_eq!(of(&["--no-replace-objects", "log", "-z"]), limits.scan);
+        assert_eq!(of(&["status", "--porcelain=v2"]), limits.scan);
+        assert_eq!(of(&["config", "--get", "log"]), limits.local);
+        assert!(limits.network > limits.scan && limits.scan > limits.local);
     }
 
     #[tokio::test]

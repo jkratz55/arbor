@@ -1,5 +1,19 @@
 use super::*;
 use arbor_domain::rebase::{Series, Step, Verb};
+
+/// Keep every message exactly as approved, including lines that start with #.
+pub(super) const MESSAGE_SETTINGS: [&str; 10] = [
+    "-c",
+    "rebase.abbreviateCommands=false",
+    "-c",
+    "rebase.instructionFormat=%s",
+    "-c",
+    "core.commentChar=#",
+    "-c",
+    "rebase.autoSquash=false",
+    "-c",
+    "commit.cleanup=verbatim",
+];
 impl Runner {
     pub async fn series(&self, s: &Snapshot, target: &Oid, token: &Cancellation) -> Result<Series> {
         verify(&s.repo)?;
@@ -8,7 +22,7 @@ impl Runner {
             bail!("Select an attached topic branch.")
         };
         ensure!(
-            s.operation == Operation::Idle && s.status.changes.is_empty(),
+            s.operation == Operation::Idle && s.status.clean(),
             "Rebase requires a clean checkout."
         );
         let data = self
@@ -119,23 +133,20 @@ impl Transaction<'_> {
         )
         .await?;
         let replay = self.start_replay(series, &source)?;
+        self.git
+            .check_blobs(s, Some(tip), &series.target, &self.token)
+            .await?;
+        for id in &series.original {
+            self.git.check_commit_blobs(s, id, &self.token).await?;
+        }
         let session = crate::editor::prepare(series)?;
         let mut child = self.git.clone();
         child.editor = Some((session.path().to_owned(), s.repo.git_dir.canonical.clone()));
         self.protect_tip(tip).await?;
         let plan = self.plan;
         self.ready_checked(|| destinations.check(plan)).await?;
-        let mut args = vec![
-            "-c",
-            "rebase.abbreviateCommands=false",
-            "-c",
-            "rebase.instructionFormat=%s",
-            "-c",
-            "core.commentChar=#",
-            "-c",
-            "rebase.autoSquash=false",
-            "-c",
-            "commit.cleanup=verbatim",
+        let mut args = MESSAGE_SETTINGS.to_vec();
+        args.extend([
             "rebase",
             "-i",
             "--no-autostash",
@@ -143,7 +154,7 @@ impl Transaction<'_> {
             "--no-rebase-merges",
             "--reapply-cherry-picks",
             "--empty=stop",
-        ];
+        ]);
         if s.identity.as_ref().is_some_and(|i| i.signing_enabled()) {
             args.push("--gpg-sign");
         }

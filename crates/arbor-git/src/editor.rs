@@ -47,6 +47,19 @@ pub(crate) fn prepare(plan: &Series) -> Result<tempfile::TempDir> {
     save(&session.path().join("plan"), plan_text.as_bytes())?;
     Ok(session)
 }
+/// Continue opens one message editor for the stopped pick. Git would strip its
+/// own notes there, and with them any line of the message starting with #.
+pub(crate) fn prepare_message(source: &Oid, message: &str) -> Result<tempfile::TempDir> {
+    let session = tempfile::Builder::new()
+        .prefix("arbor-editor-")
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir()?;
+    save(
+        &session.path().join("continue"),
+        format!("{}\n{message}", source.full()).as_bytes(),
+    )?;
+    Ok(session)
+}
 fn consume(file: &Path) -> Result<String> {
     let used = file.with_extension("used");
     ensure!(!used.try_exists()?, "Editor request already consumed.");
@@ -135,6 +148,25 @@ pub fn invoke(mode: &str, destination: &Path) -> Result<()> {
         );
         let text = fs::read_to_string(&dest)?;
         checked_todo(&text, &consume(&dir.join("plan"))?)?
+    } else if mode == "--arbor-message" && dir.join("continue").symlink_metadata().is_ok() {
+        ensure!(
+            dest == git.join("COMMIT_EDITMSG"),
+            "Unexpected editor invocation."
+        );
+        let request = consume(&dir.join("continue"))?;
+        let (source, message) = request
+            .split_once('\n')
+            .context("Invalid message request")?;
+        let done = fs::read_to_string(seq.join("done"))?;
+        let mut step = commands(&done)
+            .last()
+            .context("No stopped step")?
+            .split_ascii_whitespace();
+        ensure!(
+            step.next() == Some("pick") && step.next() == Some(source),
+            "Unexpected message request."
+        );
+        message.to_owned()
     } else {
         ensure!(
             mode == "--arbor-message"

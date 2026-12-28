@@ -38,6 +38,8 @@ pub struct Patch {
     pub disk: Option<[u8; 32]>,
     pub file: Option<FileInfo>,
     pub has_cr: bool,
+    /// A changed or context line has characters that hide or reorder code.
+    pub hidden: bool,
     pub comparison: Comparison,
     pub raw: Arc<[u8]>,
     pub hunks: Vec<Hunk>,
@@ -138,6 +140,7 @@ impl Patch {
             disk: None,
             file: None,
             has_cr: false,
+            hidden: false,
             comparison,
             raw: Arc::from([]),
             hunks: Vec::new(),
@@ -148,7 +151,7 @@ impl Patch {
         }
     }
     pub fn parse(comparison: Comparison, raw: Vec<u8>) -> Self {
-        if raw.len() > 2 * 1024 * 1024 {
+        if raw.len() > PREVIEW_BYTES {
             return Self::unavailable(
                 comparison,
                 "Diff exceeds 2 MiB. Open externally to inspect the complete file.",
@@ -165,8 +168,9 @@ impl Patch {
         // record at EOF on every side that record consumes.
         let mut can_mark = false;
         let mut terminal_hunk = false;
+        let mut hidden = false;
         for (i, line) in text.split_inclusive('\n').enumerate() {
-            if i >= 20_000 || line.len() > 16384 {
+            if i >= PREVIEW_LINES || line.len() > PREVIEW_WIDTH {
                 return Self::unavailable(
                     comparison,
                     "Preview exceeds 20,000 lines or contains a line over 16 KiB.",
@@ -232,6 +236,7 @@ impl Patch {
                 if !line.ends_with('\n') || remaining.0 < delta.0 || remaining.1 < delta.1 {
                     return Self::unavailable(comparison, "Invalid patch length.");
                 }
+                hidden |= crate::visible::has_hidden(&line[1..]);
                 remaining.0 -= delta.0;
                 remaining.1 -= delta.1;
                 can_mark = (delta.0 == 0 || remaining.0 == 0) && (delta.1 == 0 || remaining.1 == 0);
@@ -262,6 +267,7 @@ impl Patch {
             disk: None,
             file: None,
             has_cr: raw.contains(&b'\r'),
+            hidden,
             comparison,
             lfs_size,
             raw: raw.into(),
@@ -279,6 +285,127 @@ impl Patch {
                 .unwrap_or("No changes to display.");
         }
         std::str::from_utf8(&self.raw).unwrap_or("Non-UTF-8 data")
+    }
+}
+
+const PREVIEW_BYTES: usize = 2 * 1024 * 1024;
+const PREVIEW_LINES: usize = 20_000;
+const PREVIEW_WIDTH: usize = 16384;
+
+/// Build a preview of many files from Git's output as it arrives. A file that
+/// cannot be shown keeps its header and object IDs, and the others stay whole.
+/// Memory stays within the preview budget however large the comparison is.
+#[derive(Default)]
+pub struct Files {
+    out: Vec<u8>,
+    lines: usize,
+    record: Vec<u8>,
+    oversized: bool,
+    /// Where the current file's first hunk starts, in bytes and lines.
+    body: Option<(usize, usize)>,
+    skipping: bool,
+    count: usize,
+    limited: usize,
+    omitted: usize,
+    reason: Option<&'static str>,
+}
+
+impl Files {
+    const HEADER: &'static [u8] = b"diff --git ";
+
+    pub fn feed(&mut self, bytes: &[u8]) {
+        for piece in bytes.split_inclusive(|b| *b == b'\n') {
+            let room = (PREVIEW_WIDTH + 1).saturating_sub(self.record.len());
+            self.record
+                .extend_from_slice(&piece[..piece.len().min(room)]);
+            self.oversized |= piece.len() > room || self.record.len() > PREVIEW_WIDTH;
+            if piece.ends_with(b"\n") {
+                self.line();
+            }
+        }
+    }
+
+    fn line(&mut self) {
+        let line = std::mem::take(&mut self.record);
+        let oversized = std::mem::take(&mut self.oversized);
+        if line.starts_with(Self::HEADER) {
+            self.count += 1;
+            self.body = None;
+            // Leave room for this header, one notice and the final summary.
+            self.skipping = self.lines + 16 > PREVIEW_LINES
+                || self.out.len() + 2 * PREVIEW_WIDTH > PREVIEW_BYTES;
+            if self.skipping {
+                self.omitted += 1;
+                return;
+            }
+        }
+        if self.skipping {
+            return;
+        }
+        if self.body.is_none() && line.starts_with(b"@@ ") {
+            self.body = Some((self.out.len(), self.lines));
+        }
+        let problem = if oversized {
+            Some("Line over 16 KiB")
+        } else if self.body.is_some() && std::str::from_utf8(&line).is_err() {
+            Some("Not UTF-8 text")
+        } else if self.lines + 8 > PREVIEW_LINES
+            || self.out.len() + line.len() + PREVIEW_WIDTH > PREVIEW_BYTES
+        {
+            Some("Too large for this preview")
+        } else {
+            None
+        };
+        if let Some(reason) = problem {
+            if let Some((bytes, lines)) = self.body {
+                self.out.truncate(bytes);
+                self.lines = lines;
+            }
+            self.push(format!("Not shown · {reason}. Inspect this file separately.\n").as_bytes());
+            self.limit(reason);
+            self.skipping = true;
+            return;
+        }
+        if self.body.is_none() && line.starts_with(b"Binary files ") {
+            self.limit("Binary file");
+        }
+        // Git quotes unusual paths unless core.quotePath is off.
+        self.push(String::from_utf8_lossy(&line).as_bytes());
+    }
+
+    fn push(&mut self, line: &[u8]) {
+        self.out.extend_from_slice(line);
+        self.lines += 1;
+    }
+
+    fn limit(&mut self, reason: &'static str) {
+        self.limited += 1;
+        self.reason.get_or_insert(reason);
+    }
+
+    pub fn finish(mut self, comparison: Comparison) -> Patch {
+        if !self.record.is_empty() {
+            return Patch::unavailable(comparison, "Incomplete diff. Refresh before continuing.");
+        }
+        if self.omitted > 0 {
+            let more = self.omitted;
+            self.push(
+                format!(
+                    "Not shown · {more} more {}. Inspect them in Git.\n",
+                    if more == 1 { "file" } else { "files" }
+                )
+                .as_bytes(),
+            );
+        }
+        let missing = self.limited + self.omitted;
+        let mut patch = Patch::parse(comparison, self.out);
+        if missing > 0 && (patch.limitation.is_none() || !patch.raw.is_empty()) {
+            patch.limitation = Some(match (self.count, self.reason) {
+                (1, Some(reason)) => format!("{reason}. This file cannot be previewed here."),
+                (count, _) => format!("{missing} of {count} files cannot be previewed here."),
+            });
+        }
+        patch
     }
 }
 
@@ -425,6 +552,77 @@ mod tests {
             ]
         );
     }
+    #[test]
+    fn one_unusual_file_never_hides_the_others() {
+        let file = |name: &str, body: &[u8]| {
+            let mut raw = format!(
+                "diff --git a/{name} b/{name}\nindex {}..{} 100644\n--- a/{name}\n+++ b/{name}\n@@ -1 +1,2 @@\n same\n+",
+                "a".repeat(40),
+                "b".repeat(40)
+            )
+            .into_bytes();
+            raw.extend_from_slice(body);
+            raw.push(b'\n');
+            raw
+        };
+        let wide = vec![b'x'; PREVIEW_WIDTH];
+        for (bad, reason) in [
+            (&b"caf\xe9"[..], "Not UTF-8 text"),
+            (&wide[..], "Line over 16 KiB"),
+        ] {
+            let parts = [file("a", b"first"), file("bad", bad), file("z", b"last")];
+            let raw = parts.concat();
+            for size in [1, 7, raw.len()] {
+                let mut files = Files::default();
+                raw.chunks(size).for_each(|chunk| files.feed(chunk));
+                let patch = files.finish(Comparison::Staged);
+                let text = patch.text();
+                assert!(text.contains("+first\n") && text.contains("+last\n"));
+                assert!(text.contains(&format!("Not shown · {reason}")));
+                assert!(text.contains("diff --git a/bad b/bad\nindex aaaa"));
+                assert_eq!((patch.hunks.len(), patch.added), (2, 2));
+                assert_eq!(
+                    patch.limitation.as_deref(),
+                    Some("1 of 3 files cannot be previewed here.")
+                );
+            }
+        }
+        // Different contents stay distinguishable by their object IDs.
+        let mut files = Files::default();
+        files.feed(&[file("a", b"first"), file("z", b"last")].concat());
+        let whole = files.finish(Comparison::Staged);
+        assert!(whole.limitation.is_none());
+        assert_eq!(
+            &*whole.raw,
+            [file("a", b"first"), file("z", b"last")].concat()
+        );
+    }
+
+    #[test]
+    fn many_or_huge_files_stay_within_the_preview_budget() {
+        let mut files = Files::default();
+        for i in 0..30_000 {
+            files.feed(
+                format!("diff --git a/{i} b/{i}\n--- a/{i}\n+++ b/{i}\n@@ -0,0 +1 @@\n+x\n")
+                    .as_bytes(),
+            );
+        }
+        let patch = files.finish(Comparison::Staged);
+        assert!(patch.hunks.len() > 3_000, "{:?}", patch.limitation);
+        assert!(patch.text().contains("more files. Inspect them in Git."));
+        assert!(patch.limitation.unwrap().contains("of 30000 files"));
+        let mut files = Files::default();
+        files.feed(b"diff --git a/big b/big\n--- a/big\n+++ b/big\n@@ -0,0 +1,900000 @@\n");
+        for _ in 0..900_000 {
+            files.feed(b"+line\n");
+        }
+        files.feed(b"diff --git a/s b/s\n--- a/s\n+++ b/s\n@@ -0,0 +1 @@\n+small\n");
+        assert!(files.out.capacity() < 2 * PREVIEW_BYTES);
+        let patch = files.finish(Comparison::Staged);
+        assert!(patch.text().contains("Not shown · Too large") && patch.text().contains("+small"));
+        assert_eq!(patch.hunks.len(), 1);
+    }
+
     #[test]
     fn oversized_coordinates_cannot_overflow_line_numbers() {
         let raw = format!("@@ -{} +1 @@\n-a\n+b\n", usize::MAX);

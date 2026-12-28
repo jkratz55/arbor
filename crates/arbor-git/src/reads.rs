@@ -4,7 +4,7 @@ use arbor_app::Cancellation;
 use arbor_domain::{
     Checkout, Oid, Side, display_bytes,
     history::Reference,
-    patch::{Comparison, DiffOptions, FileInfo, Patch},
+    patch::{Comparison, DiffOptions, FileInfo, Files, Patch},
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -38,8 +38,11 @@ impl Runner {
             options == DiffOptions::default() || matches!(comparison, Comparison::Change(_)),
             "Only working copy diffs support display filters"
         );
-        let disk = |c: &Comparison| match c {
-            Comparison::Change(c) => crate::writes::disk_info(repo, &c.path).ok(),
+        let identity = |c: &Comparison| match c {
+            Comparison::Change(c) => {
+                let path = repo.root.canonical.join(OsStr::from_bytes(c.path.bytes()));
+                crate::observation::stamp(&path).ok()
+            }
             _ => None,
         };
         let boundaries = if let Comparison::Commit {
@@ -59,7 +62,16 @@ impl Runner {
         } else {
             None
         };
-        let stamp = disk(&comparison);
+        // Read a large file once. Its change time cannot stay the same if
+        // anything writes to it while the diff loads.
+        let before = identity(&comparison);
+        let stamp = match &comparison {
+            Comparison::Change(c) => crate::writes::disk_scan_blocking(repo, &c.path, cancel)
+                .await
+                .ok(),
+            _ => None,
+        };
+        ensure!(!cancel.canceled(), "Canceled");
         // A displayed hunk can become an index write. Its source and
         // the binary size fallback must agree with backup and verification.
         let stored;
@@ -80,7 +92,7 @@ impl Runner {
             }
         }
         ensure!(
-            stamp == disk(&patch.comparison),
+            before == identity(&patch.comparison),
             "File changed while loading. Refresh the diff."
         );
         if let Some(boundaries) = boundaries {
@@ -220,6 +232,15 @@ impl Runner {
                     ]));
                 }
             }
+        }
+        if !matches!(comparison, Comparison::Change(_)) {
+            let mut files = Files::default();
+            self.stream_patch(root, &cmd, cancel, &mut |bytes| {
+                files.feed(bytes);
+                Ok(())
+            })
+            .await?;
+            return Ok(files.finish(comparison));
         }
         let out = self.run(root, &cmd, &[], cancel, 2 * MIB + 1, true).await;
         let out = match out {

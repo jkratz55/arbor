@@ -126,8 +126,12 @@ async fn real_rebase_conflict_restart_and_abort() {
         f.git(&["switch", "-c", "topic"]);
         for name in ["first", "second"] {
             f.write("file", format!("{name}\n"));
-            f.git(&["commit", "-am", name]);
+            // Markdown headings and trailing spaces belong to the message.
+            let message = format!("{name}\n\n## Notes\n#12 tracks this  \nlast line\n");
+            f.git(&["commit", "--cleanup=verbatim", "-am", &message]);
         }
+        f.git(&["config", "core.commentChar", ";"]);
+        f.git(&["config", "commit.cleanup", "strip"]);
         f.git(&["switch", "main"]);
         f.write("file", "upstream\n");
         f.git(&["commit", "-am", "new base"]);
@@ -169,7 +173,10 @@ async fn real_rebase_conflict_restart_and_abort() {
         drop(db);
         let db = Arc::new(Database::open(&f.home().join("store")).unwrap());
         assert!(db.pending_replay(&repo).unwrap().is_some());
-        let resumed = Runner::isolated(f.home()).unwrap();
+        // A reopened Arbor is its own editor helper.
+        let resumed = Runner::isolated(f.home())
+            .unwrap()
+            .with_editor(env!("CARGO_BIN_EXE_arbor").into());
         assert_eq!(snapshot().await.operation, Operation::Rebase);
         if abort {
             let paused = snapshot().await;
@@ -251,6 +258,14 @@ async fn real_rebase_conflict_restart_and_abort() {
                 f.git(&["verify-commit", "HEAD^"]);
             }
             assert_eq!(f.git(&["show", "HEAD:file"]), b"merged 2\n");
+            for (rev, name) in [("HEAD^", "first"), ("HEAD", "second")] {
+                assert_eq!(
+                    String::from_utf8(f.git(&["log", "-1", "--format=%B", rev]))
+                        .unwrap()
+                        .trim_end_matches('\n'),
+                    format!("{name}\n\n## Notes\n#12 tracks this  \nlast line")
+                );
+            }
             assert_eq!(
                 f.git(&["rev-parse", "HEAD~2"]).trim_ascii(),
                 target.full().as_bytes()

@@ -279,16 +279,18 @@ fn metadata(mut data: &[u8], boundaries: &Boundaries, limit: usize) -> Result<Ve
         let mut next = || take(&mut data, 0);
         let abbreviation_len = abbreviation(&id, next()?)?;
         let author = display_bytes(next()?);
-        let time = std::str::from_utf8(next()?)?.parse()?;
+        // Some imported commits have no usable author date. Git then prints
+        // nothing, or digits that no clock can represent.
+        let time = std::str::from_utf8(next()?)?.parse().unwrap_or(0);
         let subject = display_bytes(next()?);
-        let date = display_bytes(next()?);
+        let date = crate::date(next()?);
         let email = String::from_utf8_lossy(next()?).into_owned();
         let mut encoding = display_bytes(next()?);
         if encoding.is_empty() {
             encoding = "UTF-8".into()
         }
-        let authored = display_bytes(next()?);
-        let committed = display_bytes(next()?);
+        let authored = crate::date(next()?);
+        let committed = crate::date(next()?);
         data = data
             .strip_prefix(b"\n")
             .context("Malformed history record.")?;

@@ -482,6 +482,14 @@ impl Panel {
         self.detail.scrollRangeToVisible(NSRange::new(0, 0));
     }
 }
+fn series_ids(p: &Panel) -> Vec<(arbor_domain::Oid, arbor_domain::rebase::Verb)> {
+    let Mode::Replay(series) = &p.mode else {
+        unreachable!()
+    };
+    let step = |s: &arbor_domain::rebase::Step| (s.id.clone(), s.verb);
+    series.steps.iter().map(step).collect()
+}
+
 impl Window {
     pub fn start_panel(&mut self) {
         self.dismiss();
@@ -929,6 +937,16 @@ impl Window {
                 assert_eq!(series.original[0], series.steps[1].id);
                 series.steps[0].verb = arbor_domain::rebase::Verb::Fixup;
                 p.rebuild_plan(0);
+                // Another tool holds a lock for one refresh. Keep this plan.
+                let edited = series_ids(self.panel.as_ref().unwrap());
+                self.status_failed(&anyhow::anyhow!("index.lock exists."));
+                let back = |w: &Self| w.panel.as_ref().unwrap().list.table.isEnabled();
+                assert!(self.stale_banner.is_some() && !back(self));
+                let state = self.snapshot.clone().unwrap();
+                self.handle(Answer::Status(state));
+                assert!(self.stale_banner.is_none() && back(self));
+                let p = self.panel.as_ref().unwrap();
+                assert!(!p.stale && series_ids(p) == edited);
             }
             409 => {
                 assert!(!self.panel.as_ref().unwrap().controls[4].isEnabled());

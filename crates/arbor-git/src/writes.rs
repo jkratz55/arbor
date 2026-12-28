@@ -24,6 +24,23 @@ pub(crate) fn disk_info(
     repo: &Checkout,
     path: &RepoPath,
 ) -> Result<([u8; 32], Option<arbor_domain::patch::FileInfo>)> {
+    disk_scan(repo, path, &Cancellation::default())
+}
+/// Selecting a file must not hold an async worker while it is hashed, and a
+/// later selection has to be able to abandon a large one.
+pub(crate) async fn disk_scan_blocking(
+    repo: &Checkout,
+    path: &RepoPath,
+    token: &Cancellation,
+) -> Result<([u8; 32], Option<arbor_domain::patch::FileInfo>)> {
+    let (repo, path, token) = (repo.clone(), path.clone(), token.clone());
+    tokio::task::spawn_blocking(move || disk_scan(&repo, &path, &token)).await?
+}
+fn disk_scan(
+    repo: &Checkout,
+    path: &RepoPath,
+    token: &Cancellation,
+) -> Result<([u8; 32], Option<arbor_domain::patch::FileInfo>)> {
     let root = &repo.root.canonical;
     let file = root.join(OsStr::from_bytes(path.bytes()));
     let mut parent = root.clone();
@@ -54,7 +71,15 @@ pub(crate) fn disk_info(
             meta.is_file(),
             "Only regular files and symlinks can be staged"
         );
-        hash.update_reader(fs::File::open(file)?)?;
+        let mut file = fs::File::open(file)?;
+        let mut chunk = vec![0; (meta.len() as usize).clamp(1, MIB)];
+        loop {
+            ensure!(!token.canceled(), "Canceled");
+            match std::io::Read::read(&mut file, &mut chunk)? {
+                0 => break,
+                n => hash.update(&chunk[..n]),
+            };
+        }
     }
     let info = arbor_domain::patch::FileInfo::Worktree {
         bytes: meta.len(),
@@ -148,6 +173,7 @@ impl GitWrite for Runner {
         let mut after = None;
         let mut phase = "Failed";
         let mut changed_tip = None;
+        let mut displaced = None;
         if tx.running {
             store.phase(id, "Reconciling", None, false)?;
             // Observe with a fresh token even if the user stopped the original process.
@@ -156,6 +182,9 @@ impl GitWrite for Runner {
                 .await;
             if let Ok(s) = &current {
                 after = s.status.head.as_ref().and_then(Head::oid).cloned();
+                if plan.cancel.canceled() {
+                    displaced = displaced_edits(&plan, s);
+                }
                 if let Some(expected) = &tx.pending_commit
                     && result.as_ref().is_err_and(|e| !e.is::<CommitMismatch>())
                     && s.status.head != plan.expected.status.head
@@ -299,14 +328,18 @@ impl GitWrite for Runner {
                 " The saved draft could not be cleared. Do not repeat the Git operation.",
             );
         }
-        if let Some(summary) = changed_tip {
+        if let Some(mut summary) = changed_tip {
+            if let Some(warning) = &displaced {
+                summary.push_str(&format!("\n\n{warning}"));
+            }
             debug_assert!(matches!(phase, "Uncertain" | "Interrupted"));
             result = Ok(summary);
         } else if phase == "Interrupted"
             && !result.as_ref().is_err_and(|e| e.is::<CommitMismatch>())
         {
+            let warning = displaced.map_or_else(String::new, |text| format!("\n\n{text}"));
             bail!(
-                "Operation stopped. Local or remote changes may have been applied. Check Activity, refresh the checkout and use Verify Remote on the Activity entry before retrying a push."
+                "Operation stopped. Local or remote changes may have been applied. Check Activity, refresh the checkout and use Verify Remote on the Activity entry before retrying a push.{warning}"
             )
         }
         match result {
@@ -339,7 +372,12 @@ impl GitWrite for Runner {
                 diverged: tx.diverged,
                 replay: tx.replay,
             }),
-            Err(error) if error.is::<CommitMismatch>() => Err(error),
+            Err(error)
+                if error.is::<CommitMismatch>()
+                    || error.is::<arbor_app::operations::StaleTracking>() =>
+            {
+                Err(error)
+            }
             Err(error)
                 if tx.running
                     && matches!(
@@ -363,6 +401,62 @@ impl GitWrite for Runner {
             Err(error) => Err(error),
         }
     }
+}
+
+/// Safe while untracked files are unknown. Everything else could overwrite
+/// one, or relies on a clean checkout that was never established.
+fn leaves_files_alone(action: &Action) -> bool {
+    use arbor_app::operations::Transfer;
+    match action {
+        Action::CommitIndex { .. }
+        | Action::Commit { .. }
+        | Action::Amend { .. }
+        | Action::Stage { .. }
+        | Action::Batch(_)
+        | Action::Setting { .. }
+        | Action::Reference(_)
+        | Action::PublishTag(..)
+        | Action::RestoreTag(..)
+        | Action::RestoreStash { .. }
+        | Action::PreserveCommit(..)
+        | Action::RemoveBackup(_)
+        | Action::Undo { .. }
+        | Action::Replace { .. }
+        | Action::Branch { switch: false, .. }
+        | Action::Track {
+            checkout: false, ..
+        } => true,
+        Action::Transfer(plan) => plan.kind != Transfer::Pull,
+        _ => false,
+    }
+}
+
+/// Committing never touches unstaged edits, but a hook can set them aside and
+/// be stopped before restoring them. Report that instead of a clean checkout.
+fn displaced_edits(plan: &Plan, now: &Snapshot) -> Option<String> {
+    if !matches!(
+        plan.action,
+        Action::CommitIndex { .. } | Action::Commit { .. } | Action::Amend { .. }
+    ) {
+        return None;
+    }
+    let unstaged = |s: &Snapshot| -> std::collections::BTreeSet<RepoPath> {
+        s.status
+            .changes
+            .iter()
+            .filter(|c| c.side == Side::Unstaged)
+            .map(|c| c.path.clone())
+            .collect()
+    };
+    let missing = &unstaged(&plan.expected) - &unstaged(now);
+    let first = missing.first()?.display();
+    let others = match missing.len() {
+        1 => String::new(),
+        n => format!(" and {} more", n - 1),
+    };
+    Some(format!(
+        "{first}{others} no longer shows its unstaged edits. A commit hook may have set them aside. Check the hook's saved copy and git stash list before editing again."
+    ))
 }
 
 impl Transaction<'_> {
@@ -398,21 +492,37 @@ impl Transaction<'_> {
             self.plan.issued.elapsed().as_secs() < 300,
             "Approval expired. Review again."
         );
+        ensure!(
+            !s.status.untracked_unknown || leaves_files_alone(&self.plan.action),
+            "{}",
+            arbor_domain::Status::UNTRACKED_UNKNOWN
+        );
         let now = self.current().await?;
         ensure!(
             now.operation != Operation::MissingIndex,
             "{}",
             Operation::MISSING_INDEX_REASON
         );
+        // Resolving one file does not depend on edits elsewhere. It checks its
+        // own attributes, and the exact bytes Git would stage, before saving.
+        let resolving = match &self.plan.action {
+            Action::Resolve(c, _) => Some(&c.change.path),
+            Action::ResolveFile(c, _) => Some(&c.change.path),
+            _ => None,
+        };
         ensure!(
-            now.features.conversion_rules == s.features.conversion_rules,
+            resolving.is_some() || now.features.conversion_rules == s.features.conversion_rules,
             "Git file conversion rules changed. Refresh and review again."
         );
         ensure!(
             now.status.head == s.status.head
                 && now.index == s.index
                 && now.staged_paths == s.staged_paths
-                && now.features == s.features
+                && match resolving {
+                    Some(path) =>
+                        now.features.aliases.contains(path) == s.features.aliases.contains(path),
+                    None => now.features == s.features,
+                }
                 && now.operation == s.operation
                 && now.sequence == s.sequence
                 && now.rebase_stop == s.rebase_stop
@@ -440,7 +550,20 @@ impl Transaction<'_> {
                 "The commit identity or signing settings changed or are unavailable. Check Git Settings and review again."
             );
         }
-        if !matches!(
+        if let Some(path) = resolving {
+            let entries = |s: &Snapshot| -> Vec<_> {
+                s.status
+                    .changes
+                    .iter()
+                    .filter(|c| &c.path == path)
+                    .cloned()
+                    .collect()
+            };
+            ensure!(
+                entries(&now) == entries(s),
+                "This conflict changed. Reload it before saving."
+            );
+        } else if !matches!(
             self.plan.action,
             Action::CommitIndex { .. } | Action::Commit { .. }
         ) {
@@ -747,9 +870,14 @@ impl Transaction<'_> {
                 );
                 if *switch {
                     ensure!(
-                        s.status.changes.is_empty(),
+                        s.status.clean(),
                         "Commit or stash changes before switching."
                     )
+                }
+                if *switch && let Some(tip) = tip {
+                    self.git
+                        .check_blobs(s, Some(tip), start, &self.token)
+                        .await?;
                 }
                 self.ready().await?;
                 if *switch {
@@ -796,7 +924,7 @@ impl Transaction<'_> {
             Action::Switch { branch, tip } => {
                 self.valid_name(branch).await?;
                 ensure!(
-                    s.status.changes.is_empty(),
+                    s.status.clean(),
                     "Commit or stash changes before switching."
                 );
                 ensure!(
@@ -815,6 +943,8 @@ impl Transaction<'_> {
                         .any(|r| r == format!("branch refs/heads/{branch}").as_bytes()),
                     "Branch is already checked out."
                 );
+                let current = head.oid();
+                self.git.check_blobs(s, current, tip, &self.token).await?;
                 self.ready().await?;
                 self.run(
                     &[
@@ -927,6 +1057,7 @@ pub(crate) use files::entry_identity;
 mod forecast;
 mod integration;
 mod inventory;
+mod objects;
 mod rebase;
 mod rebase_paths;
 mod recovery;
@@ -938,3 +1069,20 @@ mod settings;
 mod stage;
 mod stash_apply;
 mod transport;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_new_selection_abandons_hashing_the_previous_file() {
+        let f = arbor_fixtures::Fixture::mixed("sha1");
+        let repo = crate::inspect(&f.root).unwrap();
+        let path = RepoPath::new(b"README.md").unwrap();
+        let token = Cancellation::default();
+        let read = disk_scan_blocking(&repo, &path, &token).await.unwrap();
+        assert_eq!(read, disk_info(&repo, &path).unwrap());
+        token.cancel();
+        assert!(disk_scan_blocking(&repo, &path, &token).await.is_err());
+    }
+}

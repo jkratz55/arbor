@@ -49,6 +49,8 @@ pub struct Anchor {
     right: bool,
     focused: bool,
     viewport_y: Option<f64>,
+    /// Marked lines, only while a refresh redraws the same diff.
+    pub(super) marks: Option<Vec<usize>>,
 }
 
 /// Document-space top of the given record in a TextKit 1 diff.
@@ -249,6 +251,11 @@ impl Document {
         let mut folded = false;
         let (mut end, mut old, mut new) = (0, 0, 0);
         let single = matches!(patch.comparison, Comparison::Change(_));
+        let hidden = if single || !patch.hidden {
+            Default::default()
+        } else {
+            files_with_hidden_characters(patch)
+        };
         for (idx, line) in patch.text().split_terminator('\n').enumerate() {
             let mut style = b' ';
             let start = offset;
@@ -312,6 +319,9 @@ impl Document {
                 if let Some(path) = arbor_domain::patch::header_path(line) {
                     language = Language::from_path(path.bytes());
                     output.push_str(&format!("  {}", path.display()));
+                    if hidden.contains(&idx) {
+                        output.push_str("   ·   Hidden characters marked");
+                    }
                     self.files.push((start, Some(path)));
                 } else {
                     language = None;
@@ -346,15 +356,33 @@ impl Document {
     }
 }
 
-fn append_code(out: &mut String, text: &str, marks: bool) {
-    if !marks {
-        out.push_str(text);
-        return;
+/// Header records of files whose shown lines contain marked characters.
+fn files_with_hidden_characters(patch: &Patch) -> std::collections::HashSet<usize> {
+    let mut found = std::collections::HashSet::new();
+    let mut header = 0;
+    let mut hunks = patch.hunks.iter().peekable();
+    let mut end = 0;
+    for (i, line) in patch.text().split_terminator('\n').enumerate() {
+        if hunks.next_if(|h| h.lines.start == i).is_some_and(|h| {
+            end = h.lines.end;
+            true
+        }) {
+            continue;
+        }
+        if i >= end && line.starts_with("diff --git ") {
+            header = i;
+        } else if i < end && arbor_domain::visible::has_hidden(line.get(1..).unwrap_or_default()) {
+            found.insert(header);
+        }
     }
-    for c in text.chars() {
+    found
+}
+
+fn append_code(out: &mut String, text: &str, marks: bool) {
+    for c in arbor_domain::visible::characters(text) {
         match c {
-            ' ' => out.push('·'),
-            '\t' => out.push_str(arbor_domain::code_copy::TAB_MARK),
+            ' ' if marks => out.push('·'),
+            '\t' if marks => out.push_str(arbor_domain::code_copy::TAB_MARK),
             _ => out.push(c),
         }
     }
@@ -712,6 +740,7 @@ impl Window {
                 record: *record,
                 right,
                 focused: focused && restore_focus,
+                marks: None,
             })
     }
 
@@ -724,6 +753,9 @@ impl Window {
             || anchor.fingerprint != fingerprint(&patch.raw)
         {
             return false;
+        }
+        if let (Some(marks), Some(editor)) = (&anchor.marks, &self.detail) {
+            gutter::restore(editor, marks);
         }
         let doc = &self.work.document;
         for right in [anchor.right, !anchor.right] {
