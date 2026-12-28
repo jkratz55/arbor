@@ -134,6 +134,7 @@ impl Window {
     }
 
     pub fn status_failed(&mut self, failure: &anyhow::Error) {
+        self.work.held = None;
         self.navigation = None;
         self.loading = None;
         for view in [&self.detail, &self.work.other].into_iter().flatten() {

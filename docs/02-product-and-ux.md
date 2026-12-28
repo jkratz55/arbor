@@ -95,7 +95,7 @@ Push shows source, destination name, sanitized effective URL, exact outgoing lis
 
 ### S06 · Rebase plan
 
-For a clean linear topic select the exact new base. Present oldest first with full subject, original ID, action and accessible Move Up/Down. Support Pick, Reword, Squash, Fixup and Drop. Show message editors for Reword and combined commits. Draw predicted survivors, flag changed IDs, drops and known published refs. Invalid plans disable Start with a row-level reason. Include backup expiry. Recompute on source or target changes. No implied push. Closing before Start cancels the plan. Closing mid-operation keeps a resumable status route.
+For a clean linear topic select the exact new base. Present oldest first with full subject, original ID, action and accessible Move Up/Down. Support Pick, Reword, Squash, Fixup and Drop. Show message editors for Reword and combined commits. Draw predicted survivors, flag changed IDs, drops and known published refs. Invalid plans disable Start with a row-level reason. Include backup expiry. Recompute on source or target changes. No implied push. Closing before Start cancels the plan and asks first if it was edited. Refresh keeps it. Closing mid-operation keeps a resumable status route.
 
 ### S07 · Resolve and resume
 

@@ -104,8 +104,42 @@ impl Transaction<'_> {
                 token,
             )
             .await?;
-        parse(&raw, id)
-            .context("Could not confirm the stored commit. Inspect History before retrying.")
+        let mut headers = parse(&raw, id)
+            .context("Could not confirm the stored commit. Inspect History before retrying.")?;
+        // Git rewrites names as UTF-8 when it copies an older commit. Compare
+        // them in one encoding, not byte for byte.
+        let end = raw
+            .windows(2)
+            .position(|w| w == b"\n\n")
+            .unwrap_or(raw.len());
+        if raw[..end]
+            .split(|b| *b == b'\n')
+            .any(|line| line.starts_with(b"encoding "))
+        {
+            let names = self
+                .git
+                .read(
+                    self.root(),
+                    &[
+                        "--no-replace-objects",
+                        "log",
+                        "--no-show-signature",
+                        "--max-count=1",
+                        "--encoding=UTF-8",
+                        "--format=%an <%ae>%x00%cn <%ce>",
+                        id.full(),
+                        "--",
+                    ],
+                    token,
+                )
+                .await?;
+            let mut names = names.trim_ascii_end().split(|b| *b == 0);
+            if let (Some(author), Some(committer)) = (names.next(), names.next()) {
+                headers.author = arbor_domain::display_bytes(author);
+                headers.committer = arbor_domain::display_bytes(committer);
+            }
+        }
+        Ok(headers)
     }
 }
 

@@ -72,6 +72,7 @@ pub(super) fn read(db: &Connection, id: i64) -> Result<Option<Replay>> {
 
 impl Database {
     pub(super) fn pending_plan(&self, repo: &Checkout) -> Result<Option<Replay>> {
+        identity::observe(repo);
         let db = self.lock()?;
         let op:Option<i64>=db.query_row("SELECT r.operation FROM replays r JOIN operations o ON o.id=r.operation WHERE o.checkout=? AND r.completed IS NULL AND r.paused IS NOT NULL ORDER BY r.operation DESC LIMIT 1",[fingerprint(repo)],|r|r.get(0)).optional()?;
         match op {
@@ -81,6 +82,7 @@ impl Database {
     }
 
     pub(super) fn save_plan(&self, repo: &Checkout, plan: &Replay) -> Result<()> {
+        identity::observe(repo);
         let mut db = self.lock()?;
         let tx = db.transaction()?;
         let op = plan.operation;

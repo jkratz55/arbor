@@ -167,6 +167,21 @@ pub(super) fn vacant(repo: &Checkout, path: &RepoPath) -> Result<bool> {
     }
 }
 
+/// Also when a file or link now stands where a parent folder was.
+pub(super) fn absent(repo: &Checkout, path: &RepoPath) -> Result<bool> {
+    match vacant(repo, path) {
+        Err(e)
+            if matches!(
+                e.downcast_ref::<rustix::io::Errno>(),
+                Some(&(rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP))
+            ) =>
+        {
+            Ok(true)
+        }
+        result => result,
+    }
+}
+
 pub(crate) fn entry_identity(repo: &Checkout, path: &RepoPath) -> Result<Option<(unix::Dev, u64)>> {
     let (dir, name) = parent(&repo.root, path, false)?;
     match unix::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {

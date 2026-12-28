@@ -111,12 +111,13 @@ impl Window {
         if let Some(s) = self.snapshot.clone() {
             self.show_changes(s);
             if locate {
-                self.work.restore_history = Some(HistoryAnchor {
+                self.seek_history(Some(HistoryAnchor {
                     id,
                     inspected: None,
                     parent: 0,
                     origin: None,
-                });
+                    several: Vec::new(),
+                }));
             }
         }
         if left_panel {

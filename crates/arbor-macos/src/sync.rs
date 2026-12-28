@@ -72,6 +72,11 @@ impl Window {
         let Some(s) = self.snapshot.clone() else {
             return;
         };
+        if tag == ABORT && s.status.untracked_unknown {
+            self.status
+                .setStringValue(&ns(arbor_domain::Status::UNTRACKED_UNKNOWN));
+            return;
+        }
         if tag == SKIP && !s.skip_allowed() || tag == CONTINUE && !s.continue_allowed() {
             self.operation_info();
             return;
@@ -281,6 +286,53 @@ impl Window {
         if self.transfer_current(&s, kind) {
             self.session.request(Query::Prepare(s, kind, name, target))
         }
+    }
+    /// A lookup that ends during a refresh used to vanish without a word.
+    /// Keep it until the refresh shows whether it still applies.
+    pub(super) fn hold_review(&mut self, answer: Answer) -> Option<Answer> {
+        let (Answer::BranchReview(s, _)
+        | Answer::TagReview(s, _)
+        | Answer::RemoteList(s, _)
+        | Answer::ChangeReview(s, _)
+        | Answer::MergeReview(s, _)
+        | Answer::InspectedRemote(s, ..)
+        | Answer::Series(s, _)
+        | Answer::Amend(s, ..)
+        | Answer::Remotes(s, ..)
+        | Answer::Prepared(s, _)) = &answer
+        else {
+            return Some(answer);
+        };
+        if self.session.pending(arbor_app::Slot::Status) {
+            self.status
+                .setStringValue(ns_string!("Waiting for the refresh to finish…"));
+            self.work.held = Some(Box::new(answer));
+            return None;
+        }
+        let now = self.snapshot.clone()?;
+        if Arc::ptr_eq(&now, s) {
+            return Some(answer);
+        }
+        // Fetch and Push depend little on the files that a build keeps
+        // writing. Look them up again for the state on screen.
+        let again = match answer {
+            Answer::Remotes(_, kind, _) => Some((kind, Query::Remotes(now.clone(), kind))),
+            Answer::Prepared(_, p) => {
+                let target = (p.kind == Transfer::Publish).then_some(p.target);
+                Some((
+                    p.kind,
+                    Query::Prepare(now.clone(), p.kind, p.remote, target),
+                ))
+            }
+            _ => None,
+        };
+        match again {
+            Some((kind, query)) if self.transfer_current(&now, kind) => self.session.request(query),
+            _ => self.status.setStringValue(ns_string!(
+                "The repository changed before this was ready. Choose the command again."
+            )),
+        }
+        None
     }
     fn transfer_current(&self, s: &Arc<Snapshot>, kind: Transfer) -> bool {
         let command = match kind {

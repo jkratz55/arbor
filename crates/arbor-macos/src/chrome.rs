@@ -415,6 +415,7 @@ impl Window {
             })));
             state.setAccessibilityLabel(Some(&ns(&format!("Inspect {progress}"))));
         }
+        let unknown = s.status.untracked_unknown;
         let mut end = w - 10.;
         let mut add =
             |tag, title: &str, icon: &str, width: f64, show: bool, enabled: bool, help: &str| {
@@ -480,7 +481,15 @@ impl Window {
             s.operation,
             Operation::Merge | Operation::Rebase | Operation::Revert | Operation::CherryPick
         ) {
-            add(ABORT, "Abort", "xmark.circle", 80., true, true, "");
+            add(
+                ABORT,
+                "Abort",
+                "xmark.circle",
+                80.,
+                true,
+                !unknown,
+                arbor_domain::Status::UNTRACKED_UNKNOWN,
+            );
             if matches!(s.operation, Operation::Rebase | Operation::CherryPick) {
                 add(
                     SKIP,
@@ -499,9 +508,10 @@ impl Window {
                 100.,
                 true,
                 s.continue_allowed(),
-                s.rebase_stop.as_ref().and_then(|r| r.blocked).unwrap_or(
-                    "Resolve all conflicts and check the active operation before continuing.",
-                ),
+                s.rebase_stop
+                    .as_ref()
+                    .and_then(|r| r.blocked)
+                    .unwrap_or_else(|| s.continue_issue()),
             );
         } else if !bare && !missing {
             if !small {
@@ -511,10 +521,14 @@ impl Window {
                     "archivebox",
                     82.,
                     true,
-                    !clean && idle && s.features.stash_save_limit().is_none(),
-                    s.features
-                        .stash_save_limit()
-                        .unwrap_or("No local changes available to stash."),
+                    !clean && !unknown && idle && s.features.stash_save_limit().is_none(),
+                    if unknown {
+                        arbor_domain::Status::UNTRACKED_UNKNOWN
+                    } else {
+                        s.features
+                            .stash_save_limit()
+                            .unwrap_or("No local changes available to stash.")
+                    },
                 )
             }
             let publish = s.status.upstream.is_none();
@@ -534,7 +548,11 @@ impl Window {
                 if small { 37. } else { 68. },
                 !small,
                 idle && clean && !publish,
-                "Pull requires a clean branch with an upstream.",
+                if unknown {
+                    arbor_domain::Status::UNTRACKED_UNKNOWN
+                } else {
+                    "Pull requires a clean branch with an upstream."
+                },
             );
             add(
                 FETCH,

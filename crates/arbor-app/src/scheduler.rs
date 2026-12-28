@@ -50,14 +50,40 @@ impl Drop for Writer {
 
 pub(crate) struct Scheduler {
     groups: Mutex<HashMap<FileIdentity, Weak<Repository>>>,
+    slow: Mutex<HashMap<FileIdentity, std::time::Instant>>,
     global: Arc<Semaphore>,
 }
 impl Scheduler {
     pub fn new() -> Self {
         Self {
             groups: Mutex::new(HashMap::new()),
+            slow: Mutex::new(HashMap::new()),
             global: Arc::new(Semaphore::new(3)),
         }
+    }
+    /// Saving file times rewrites the index. Do that only while no write of
+    /// ours is reviewing or replacing it, and keep others out meanwhile.
+    pub fn settle(&self, query: Query) -> (Query, Option<OwnedSemaphorePermit>) {
+        let Query::Rescan(repo, true) = query else {
+            return (query, None);
+        };
+        let idle = self
+            .group(&repo.common)
+            .writer
+            .clone()
+            .try_acquire_owned()
+            .ok();
+        (Query::Rescan(repo, idle.is_some()), idle)
+    }
+    /// Once in ten minutes per checkout.
+    pub fn first_slow(&self, git_dir: &FileIdentity) -> bool {
+        let mut slow = self.slow.lock().unwrap_or_else(|p| p.into_inner());
+        slow.retain(|_, at| at.elapsed().as_secs() < 600);
+        let first = !slow.contains_key(git_dir);
+        if first {
+            slow.insert(git_dir.clone(), std::time::Instant::now());
+        }
+        first
     }
     pub fn group(&self, common: &FileIdentity) -> Arc<Repository> {
         let mut groups = self
@@ -86,7 +112,7 @@ impl Scheduler {
         use Query::*;
         let repo = match query {
             Status(r)
-            | Rescan(r)
+            | Rescan(r, _)
             | OpenFile(r, ..)
             | Files(r, ..)
             | Trace(r, ..)

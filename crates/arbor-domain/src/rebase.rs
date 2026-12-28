@@ -106,6 +106,19 @@ impl crate::Snapshot {
             }
     }
 
+    /// Why Continue is unavailable.
+    pub fn continue_issue(&self) -> &'static str {
+        let changes = &self.status.changes;
+        if self.operation == crate::Operation::Rebase
+            && self.skip_allowed()
+            && !changes.iter().any(|c| c.side == crate::Side::Conflict)
+        {
+            "Nothing is staged for this commit, so Git would leave it out. Choose Skip to do that, or stage a change first."
+        } else {
+            "Check the active operation and resolve any remaining conflicts first."
+        }
+    }
+
     pub fn continue_allowed(&self) -> bool {
         if self
             .status
@@ -119,7 +132,15 @@ impl crate::Snapshot {
             crate::Operation::Merge => {
                 self.merge_parent.is_some() && self.prepared_message.is_some()
             }
-            crate::Operation::Rebase => self.skip_allowed(),
+            // Git drops the commit without a word if nothing is staged.
+            crate::Operation::Rebase => {
+                self.skip_allowed()
+                    && self
+                        .status
+                        .changes
+                        .iter()
+                        .any(|c| c.side == crate::Side::Staged)
+            }
             crate::Operation::CherryPick | crate::Operation::Revert => {
                 self.sequence_commit.is_some()
                     && self.prepared_message.is_some()

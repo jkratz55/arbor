@@ -391,7 +391,7 @@ impl Transaction<'_> {
     /// Let Git convert the saved file against a private copy of this index. It
     /// keeps CRLF when the current version already has it, which a plain
     /// hash-object cannot know.
-    pub(super) async fn staged_blob(&self, path: &RepoPath) -> Result<Oid> {
+    pub(super) async fn staged_blob(&self, path: &RepoPath) -> Result<(u32, Oid)> {
         let private = self.private_index().await?;
         let name = OsStr::from_bytes(path.bytes());
         let add: [&OsStr; 5] = [
@@ -413,13 +413,18 @@ impl Transaction<'_> {
         let entry = row
             .strip_suffix([&b"\t"[..], path.bytes(), &[0]].concat().as_slice())
             .context("Git did not prepare exactly this file.")?;
-        let mut fields = entry.split(|b| *b == b' ').skip(1);
+        let mut fields = entry.split(|b| *b == b' ');
+        let mode = match fields.next() {
+            Some(b"100644") => 0o100644,
+            Some(b"100755") => 0o100755,
+            _ => bail!("Git did not prepare a regular file."),
+        };
         let id = Oid::parse(fields.next().unwrap_or_default()).context("Invalid prepared file.")?;
         ensure!(
             fields.next() == Some(b"0".as_slice()) && fields.next().is_none(),
             "Git did not resolve this file in the prepared index."
         );
-        Ok(id)
+        Ok((mode, id))
     }
 
     /// write-tree may refresh the cache-tree extension. Use the private

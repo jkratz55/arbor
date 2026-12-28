@@ -24,6 +24,8 @@ mod actions;
 mod commit_probe;
 mod composer;
 mod diagnostics;
+#[cfg(debug_assertions)]
+pub mod view_probe;
 use diagnostics::DIAGNOSTICS;
 mod drafts;
 mod file_action;
@@ -1454,6 +1456,7 @@ impl Window {
     }
     fn command(&mut self, tag: isize) {
         self.work.leave = None;
+        self.work.held = None;
         if self.work.message.is_some() {
             return;
         }
@@ -1763,7 +1766,7 @@ impl Window {
     fn rescan(&mut self) {
         if let Some(repo) = &self.checkout {
             self.status.setStringValue(ns_string!("Refreshing…"));
-            self.session.request(Query::Rescan(repo.clone()));
+            self.session.request(Query::Rescan(repo.clone(), true));
         }
     }
     fn handle(&mut self, answer: Answer) {
@@ -1816,8 +1819,13 @@ impl Window {
                         p.stale = true;
                         p.selected = -2;
                         if let Some(s) = &self.snapshot {
-                            p.update(s)
+                            // The rows still name what they did. Load the
+                            // selected one again after its details are reset.
+                            p.update(s);
+                            p.load_inventory(&mut self.session, s);
                         }
+                    } else if matches!(p.mode, Mode::Replay(..)) {
+                        p.selected = -2;
                     }
                 }
                 Answer::PublicationTarget(check) => self.confirm_remote_check(*check),
@@ -1915,6 +1923,9 @@ impl Window {
             }
             return;
         }
+        let Some(answer) = self.hold_review(answer) else {
+            return;
+        };
         match answer {
             Answer::OpenFile(..) | Answer::FileMatches(..) => {}
             Answer::Files(id, names, b) => self.history_files(id, names, b),
@@ -2338,6 +2349,16 @@ impl Window {
             Answer::History(data, skip) => self.history_page(data, skip),
             Answer::CommitInfo(data) => self.commit_info(&data),
             Answer::Patch(patch) => {
+                // Saving the file changes only what is on disk. The staged diff
+                // on screen, its marks and its position are still right.
+                if let Some(shown) = &mut self.work.patch
+                    && **shown != *patch
+                    && shown.comparison == patch.comparison
+                    && shown.raw == patch.raw
+                    && shown.limitation == patch.limitation
+                {
+                    *shown = patch.clone();
+                }
                 if let Some(detail) = &self.detail {
                     if self.work.patch.as_ref() != Some(&patch) {
                         if self
@@ -2531,6 +2552,16 @@ impl Window {
                                 self.work.options
                             },
                         ))
+                    } else if self.work.patch.is_none()
+                        && self.panel.is_none()
+                        && !self.session.pending(arbor_app::Slot::Detail)
+                    {
+                        // The last attempt failed. Its cause may be gone.
+                        if self.work.review {
+                            self.show_changes(snapshot);
+                        } else {
+                            self.selected = -1;
+                        }
                     }
                 } else {
                     if self.work.review
@@ -2541,19 +2572,14 @@ impl Window {
                         self.work.review = false;
                         self.work.compose.notice = Some((std::time::Instant::now(), reason.into()));
                     }
-                    // Re-read the pinned selection after a ref update or a
-                    // shallow fetch, including when it was beyond page one.
-                    let anchor = self
-                        .work
-                        .restore_history
-                        .clone()
-                        .or_else(|| self.history_anchor());
                     self.show_update(snapshot);
-                    self.work.restore_history = anchor;
                 }
                 self.remember_branch();
                 if let Some(plan) = self.work.completed_replay.take() {
                     self.replay_result(plan);
+                }
+                if let Some(answer) = self.work.held.take() {
+                    self.handle(*answer);
                 }
             }
         }
@@ -2638,9 +2664,9 @@ impl Window {
         self.sample_message(false);
         self.fetch_age();
         self.show_setup_progress();
-        // A completed status refresh can replace both fields. Keep results in
+        // A completed status refresh can replace every field. Keep results in
         // the session queue until the input method accepts or cancels its text.
-        if self.composing_message() {
+        if self.composing() {
             return;
         }
         while let Some((slot, event)) = self.session.poll() {
@@ -2886,6 +2912,20 @@ impl Window {
                         && matches!(p.mode, Mode::Results(..))
                     {
                         p.detail.setString(ns_string!("This patch is unavailable. The saved object may have expired or been removed. Check History and Recovery."));
+                        continue;
+                    }
+                    if slot == arbor_app::Slot::Detail
+                        && self.panel.is_none()
+                        && self.work.patch.is_none()
+                        && let Some(detail) = &self.detail
+                        && detail.string().to_string() == "Loading…"
+                    {
+                        text_lines(
+                            detail,
+                            &format!(
+                                "Could not load this diff.\n\n{e}\n\nArbor tries again on each refresh."
+                            ),
+                        );
                         continue;
                     }
                     if slot == arbor_app::Slot::CommitInfo {

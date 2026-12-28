@@ -55,6 +55,32 @@ impl Subscription {
     }
 }
 
+/// Files which even a read-only git status creates or touches. Reacting to
+/// them would start another read, which touches them again, forever. None of
+/// them changes what Arbor shows without a ref or the index changing too.
+fn noise(path: &Path, git_dirs: &[PathBuf]) -> bool {
+    let Some(inside) = git_dirs.iter().find_map(|dir| path.strip_prefix(dir).ok()) else {
+        return false;
+    };
+    let own = |name: &std::ffi::OsStr| {
+        let name = name.as_encoded_bytes();
+        matches!(
+            name,
+            b"objects" | b"lfs" | b"fsmonitor--daemon" | b"fsmonitor--daemon.ipc"
+        ) || name.starts_with(b"sharedindex")
+    };
+    let mut names = inside.components().map(|part| part.as_os_str());
+    match names.next() {
+        // Submodules and linked worktrees repeat the layout under a name of
+        // any depth. A branch may be called objects, so stop at its folder.
+        Some(first) if first == "modules" || first == "worktrees" => names
+            .take_while(|name| *name != "refs" && *name != "logs")
+            .any(own),
+        Some(first) => own(first),
+        None => false,
+    }
+}
+
 const QUIET: Duration = Duration::from_millis(150);
 const MAX_BURST: Duration = Duration::from_secs(1);
 const FALLBACK: Duration = Duration::from_secs(10);
@@ -111,6 +137,10 @@ async fn run(
 ) {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let degraded = failed.clone();
+    let private = [
+        repo.common.canonical.clone(),
+        repo.git_dir.canonical.clone(),
+    ];
     let watcher = tokio::task::spawn_blocking(move || -> notify::Result<_> {
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
@@ -121,6 +151,11 @@ async fn run(
                         kind: EventKind::Access(_),
                         ..
                     }) => return,
+                    Ok(ref e)
+                        if !e.paths.is_empty() && e.paths.iter().all(|p| noise(p, &private)) =>
+                    {
+                        return;
+                    }
                     Ok(_) => {}
                 }
                 // A saturated inbox already has a full rescan pending.
@@ -183,6 +218,34 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_files_that_reads_touch_are_ignored() {
+        let dirs = [PathBuf::from("/r/.git"), PathBuf::from("/r/.git")];
+        for path in [
+            "/r/.git/sharedindex.0a1b",
+            "/r/.git/sharedindex_Xy12",
+            "/r/.git/lfs/tmp",
+            "/r/.git/objects/0a/1b",
+            "/r/.git/fsmonitor--daemon/cookies/1-2",
+            "/r/.git/modules/a/b/lfs/tmp",
+            "/r/.git/worktrees/w/sharedindex.0a",
+        ] {
+            assert!(noise(Path::new(path), &dirs), "{path}");
+        }
+        for path in [
+            "/r/.git",
+            "/r/.git/index",
+            "/r/.git/HEAD.lock",
+            "/r/.git/refs/heads/objects/one",
+            "/r/.git/modules/a/refs/heads/lfs/x",
+            "/r/.git/modules/a/index",
+            "/r/objects/file",
+            "/r/lfs/tmp",
+        ] {
+            assert!(!noise(Path::new(path), &dirs), "{path}");
+        }
+    }
+
     #[test]
     fn quiet_delay_has_a_hard_deadline_under_continuous_events() {
         let now = Instant::now();

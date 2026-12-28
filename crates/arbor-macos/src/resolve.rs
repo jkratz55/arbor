@@ -240,8 +240,6 @@ pub struct Resolver {
     /// Check again after a failed read instead of giving up the draft.
     recheck: Option<std::time::Instant>,
     failures: u8,
-    /// The instructions a recheck temporarily replaced.
-    paused_status: Option<Retained<NSString>>,
 }
 impl Resolver {
     /// Edits elsewhere in the checkout cannot affect this conflict. Compare
@@ -323,9 +321,23 @@ impl Resolver {
     pub fn change(&self) -> arbor_domain::Change {
         self.data.change.clone()
     }
+    /// What to do next, from the state now. A recheck only replaces it briefly.
+    fn guide(&self) {
+        if self.stale {
+            return;
+        }
+        self.controls.status.setStringValue(&ns(if self.reviewing {
+            "Review the complete result. Saving stages this file and keeps Git paused."
+        } else if self.decisions.accepted() {
+            "Accepted. Editing this region requires accepting it again."
+        } else {
+            "Edit the marked region or choose a side. Context is read-only."
+        }));
+    }
     fn render(&mut self, manual: Option<&str>) {
         let p = &self.data.proposal;
         self.reviewing = manual.is_some() || self.decisions.remaining() == 0;
+        self.guide();
         let region = p
             .regions
             .get(self.decisions.position())
@@ -340,13 +352,6 @@ impl Resolver {
                 p.regions.len(),
                 self.decisions.remaining()
             )));
-            self.controls
-                .status
-                .setStringValue(&ns(if self.decisions.accepted() {
-                    "Accepted. Editing this region requires accepting it again."
-                } else {
-                    "Edit the marked region or choose a side. Context is read-only."
-                }));
             layout::paint(
                 &self.controls.inputs[0],
                 &self.data.sources[1],
@@ -364,9 +369,6 @@ impl Resolver {
             self.controls
                 .progress
                 .setStringValue(ns_string!("Result    ·    Review entire file"));
-            self.controls.status.setStringValue(ns_string!(
-                "Review the complete result. Saving stages this file and keeps Git paused."
-            ));
             for (v, s) in self.controls.inputs.iter().zip(&self.data.sources[1..]) {
                 layout::paint(v, s, None, code::Mark::Left)
             }
@@ -508,9 +510,7 @@ impl Window {
         if let Some(r) = &mut self.resolver {
             r.failures = 0;
             r.recheck = None;
-            if let Some(text) = r.paused_status.take() {
-                r.controls.status.setStringValue(&text);
-            }
+            r.guide();
             if r.data != data || !r.still_applies(&s) {
                 r.outdated()
             } else if r.s != s {
@@ -551,7 +551,6 @@ impl Window {
             stale: false,
             recheck: None,
             failures: 0,
-            paused_status: None,
         };
         r.render(None);
         self.window.makeFirstResponder(Some(&r.controls.result));
@@ -820,9 +819,6 @@ impl Window {
                 "Arbor could not check this conflict. Save your draft separately or reload."
             ));
         } else if !r.stale {
-            if r.paused_status.is_none() {
-                r.paused_status = Some(r.controls.status.stringValue());
-            }
             let delay = std::time::Duration::from_secs(if write { 0 } else { 2 });
             r.recheck = Some(std::time::Instant::now() + delay);
             r.controls.status.setStringValue(ns_string!(

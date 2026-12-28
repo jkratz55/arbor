@@ -35,6 +35,7 @@ env ARBOR_HOOK_EXIT=same target/debug/arbor --hook-probe
 env ARBOR_HOOK_EXIT=changed target/debug/arbor --hook-probe
 target/debug/arbor --signature-probe
 target/debug/arbor --review-probe
+target/debug/arbor --view-probe
 target/debug/arbor --refresh-probe
 target/debug/arbor --handoff-probe
 target/debug/arbor --slow-probe

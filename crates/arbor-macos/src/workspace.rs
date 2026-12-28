@@ -35,6 +35,12 @@ pub struct Workspace {
     pub back: Vec<Location>,
     pub trace_restore: Option<TraceLocation>,
     pub restore_history: Option<HistoryAnchor>,
+    /// A finished lookup waiting for the refresh that began meanwhile.
+    pub(super) held: Option<Box<Answer>>,
+    /// What the views on screen were built for.
+    pub(super) shown: Option<Shown>,
+    /// What `history_data` holds, if it is complete up to `cursor`.
+    pub(super) listed: Option<Listed>,
     pub forward: Vec<Location>,
     pub split: bool,
     pub horizontal: bool,
@@ -136,10 +142,18 @@ impl Window {
             _ => {}
         }
     }
+    /// Build the views again. Everything the reader set up in them, from the
+    /// keyboard focus to the place in a long list, survives if they still
+    /// show the same thing.
     pub fn show_changes(&mut self, s: Arc<Snapshot>) {
+        let kept = self.kept_view();
+        self.rebuild_view(s);
+        self.restore_view(kept);
+    }
+    fn rebuild_view(&mut self, s: Arc<Snapshot>) {
         self.dismiss();
         self.work.restore_history = None;
-        self.work.unavailable_commit = None;
+        let unavailable = self.work.unavailable_commit.take();
         self.work.parent = 0;
         self.prepare_compose(&s);
         self.session.invalidate(Slot::Detail);
@@ -734,12 +748,28 @@ impl Window {
             detail.setEditable(true);
             detail.setAllowsUndo(true);
         } else if history {
-            self.work.filtered.clear();
-            self.work.history_data.clear();
-            self.work.cursor = 0;
             self.work.search_at = None;
-            self.work.finished = false;
-            self.load_history();
+            let listed = Listed {
+                tips: self.work.tips.clone(),
+                query: self.work.query.clone(),
+                shallow: s.features.shallow,
+                replacements: s.features.replacements,
+            };
+            if self.work.listed.as_ref() == Some(&listed) {
+                // The same commits. Most refreshes only follow a file edit.
+                self.work.unavailable_commit = unavailable;
+                if let Some(more) = &self.work.more {
+                    more.setEnabled(!self.work.finished)
+                }
+                self.filter_history();
+            } else {
+                self.work.filtered.clear();
+                self.work.history_data.clear();
+                self.work.cursor = 0;
+                self.work.finished = false;
+                self.work.listed = None;
+                self.load_history();
+            }
         } else {
             self.filter_files();
             if std::mem::take(&mut self.work.focus_edits) && !review {
@@ -1053,19 +1083,38 @@ impl Window {
         self.work.finished = data.finished;
         self.work.cursor = data.next;
         self.work.history_data.extend(data.commits);
+        self.work.listed = self.snapshot.as_ref().map(|s| Listed {
+            tips: self.work.tips.clone(),
+            query: self.work.query.clone(),
+            shallow: s.features.shallow,
+            replacements: s.features.replacements,
+        });
         let anchor = self.work.restore_history.take();
+        self.place_history(anchor, data.next > skip);
+    }
+    /// Return to a commit now if its page is already here, else once it is.
+    pub(super) fn seek_history(&mut self, anchor: Option<HistoryAnchor>) {
+        if self.work.history && self.work.listed.is_some() && !self.session.pending(Slot::History) {
+            self.place_history(anchor, true);
+        } else {
+            self.work.restore_history = anchor;
+        }
+    }
+    fn place_history(&mut self, anchor: Option<HistoryAnchor>, progress: bool) {
+        let (next, finished) = (self.work.cursor, self.work.finished);
         let mut origin = None;
+        let mut several = Vec::new();
         if let Some(target) = anchor {
             let found = self.work.history_data.iter().any(|c| c.id == target.id);
             let need_more = if let Some(inspected) = target.inspected {
-                data.next < inspected || !found && data.next < inspected.saturating_add(2000)
+                next < inspected || !found && next < inspected.saturating_add(2000)
             } else {
-                !found && data.next < 10_000
+                !found && next < 10_000
             };
-            if !data.finished && need_more && data.next > skip {
+            if !finished && need_more && progress {
                 self.work.restore_history = Some(target);
                 self.status
-                    .setStringValue(&ns(&format!("Locating commit…    {} inspected", data.next)));
+                    .setStringValue(&ns(&format!("Locating commit…    {next} inspected")));
                 self.load_history();
                 return;
             }
@@ -1073,6 +1122,7 @@ impl Window {
                 self.work.selected_commit = Some(target.id);
                 self.work.parent = target.parent;
                 origin = target.origin;
+                several = target.several;
                 self.status_summary();
             } else if target.inspected.is_none()
                 && !self.work.tips.is_empty()
@@ -1101,9 +1151,9 @@ impl Window {
                 } else {
                     "matches"
                 },
-                data.next,
-                if data.next == 1 { "commit" } else { "commits" },
-                if data.finished {
+                next,
+                if next == 1 { "commit" } else { "commits" },
+                if finished {
                     "Search complete"
                 } else {
                     "Load more to continue"
@@ -1114,13 +1164,19 @@ impl Window {
             more.setEnabled(!self.work.finished)
         }
         self.filter_history();
+        let Some(files) = &self.files else { return };
+        let row = |id: &Oid| {
+            let w = &self.work;
+            w.filtered.iter().position(|&i| &w.history_data[i].id == id)
+        };
+        // The commit whose details were shown comes last, so it stays current.
+        if several.len() > 1
+            && let Some(rows) = several.iter().map(row).collect::<Option<Vec<_>>>()
+        {
+            select_rows(&files.table, &rows);
+        }
         if let Some(port) = origin
-            && let Some(files) = &self.files
-            && let Some(i) = self
-                .work
-                .filtered
-                .iter()
-                .position(|&i| self.work.history_data[i].id == port.key)
+            && let Some(i) = row(&port.key)
         {
             port.apply(&files.table, i);
         }

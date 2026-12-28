@@ -46,9 +46,17 @@ struct CheckoutPolicy {
     partial: bool,
     autocrlf: bool,
     rules: Box<blake3::Hasher>,
+    attributes: std::collections::BTreeMap<RepoPath, Box<blake3::Hasher>>,
     converted: std::collections::BTreeSet<RepoPath>,
     large_files: Vec<RepoPath>,
     lfs_available: bool,
+}
+
+impl CheckoutPolicy {
+    fn rule(&mut self, path: &[u8]) -> Result<&mut blake3::Hasher> {
+        let path = RepoPath::new(path).context("Invalid attribute path")?;
+        Ok(self.attributes.entry(path).or_default())
+    }
 }
 
 impl Runner {
@@ -82,6 +90,11 @@ impl Runner {
         f.autocrlf = policy.autocrlf;
         f.conversion_rules = *policy.rules.finalize().as_bytes();
         f.converted = policy.converted;
+        f.attributes = policy
+            .attributes
+            .into_iter()
+            .map(|(path, rule)| (path, *rule.finalize().as_bytes()))
+            .collect();
         f.large_files = policy.large_files;
         f.lfs_available = policy.lfs_available;
         Ok((index, f))
@@ -150,13 +163,7 @@ impl Runner {
             let name = fields.next().context("Missing attribute name.")?;
             let value = fields.next().context("Missing attribute value.")?;
             if name == b"filter" && value == b"unspecified" {
-                policy
-                    .rules
-                    .update(b"explicit\0")
-                    .update(path)
-                    .update(&[0])
-                    .update(value)
-                    .update(&[0]);
+                policy.rule(path)?.update(b"explicit\0");
                 policy
                     .converted
                     .insert(RepoPath::new(path).context("Invalid filter path")?);
@@ -294,10 +301,7 @@ impl Runner {
                     let value = fields.next().context("Missing attribute value")?;
                     if value != b"unspecified" {
                         policy
-                            .rules
-                            .update(b"attr\0")
-                            .update(path)
-                            .update(&[0])
+                            .rule(path)?
                             .update(name.as_bytes())
                             .update(&[0])
                             .update(value)

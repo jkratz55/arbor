@@ -491,19 +491,26 @@ impl Transaction<'_> {
         // index lock. Check the prepared bytes and use the reviewed mode.
         let mut resolved = None;
         let mut staged = None;
+        let mut mode = None;
         let mut input = if let Some(v) = result {
-            let id = self.staged_blob(path).await?;
+            let (prepared, id) = self.staged_blob(path).await?;
+            // Keep the file on disk as it is, and Git knows whether its
+            // executable bit counts here (core.fileMode).
+            if original == result {
+                mode = Some(prepared);
+            }
+            let mode = mode.unwrap_or_else(|| v.git_mode());
             let stored = self.read(&["cat-file", "blob", id.full()]).await?;
             ensure!(
                 only_line_endings(v.bytes, &stored),
                 "Git would stage different contents than the reviewed file. Check its attributes and stage it with Git."
             );
             staged = Some(id.clone());
-            let mut record = format!("H {:06o} {} 0\t", v.git_mode(), id.full()).into_bytes();
+            let mut record = format!("H {mode:06o} {} 0\t", id.full()).into_bytes();
             record.extend_from_slice(path.bytes());
             record.push(0);
             resolved = Some(record);
-            format!("{:06o} {}\t", v.git_mode(), id.full()).into_bytes()
+            format!("{mode:06o} {}\t", id.full()).into_bytes()
         } else {
             let size = match self
                 .read(&["rev-parse", "--show-object-format"])
@@ -544,7 +551,7 @@ impl Transaction<'_> {
                 .position(|b| *b == b'\t')
                 .context("Missing resolved index entry.")?;
             let mut parts = row[..tab].split(|b| *b == b' ');
-            let expected = if result.git_mode() == 0o100755 {
+            let expected = if mode.unwrap_or_else(|| result.git_mode()) == 0o100755 {
                 b"100755"
             } else {
                 b"100644"

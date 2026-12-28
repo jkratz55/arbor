@@ -641,6 +641,9 @@ impl Window {
             return;
         }
         if matches!(tag, BACK | DISMISS | CHANGES | HISTORY) {
+            if !self.leaves_plan() {
+                return;
+            }
             self.end_panel();
             if matches!(tag, CHANGES | HISTORY) {
                 self.workspace_command(tag)

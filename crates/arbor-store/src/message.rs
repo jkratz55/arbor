@@ -4,6 +4,7 @@ use rusqlite::TransactionBehavior;
 
 impl Database {
     pub(super) fn reviewed_message(&self, repo: &Checkout, request: Request) -> Result<Record> {
+        identity::observe(repo);
         let mut conn = self.lock()?;
         let (target, behavior) = match &request {
             Request::Load(target) => (target, TransactionBehavior::Deferred),

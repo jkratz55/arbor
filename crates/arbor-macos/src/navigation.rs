@@ -50,6 +50,63 @@ pub struct HistoryAnchor {
     pub inspected: Option<usize>,
     pub parent: usize,
     pub(super) origin: Option<Viewport<Oid>>,
+    /// Every selected commit when there are more, `id` last.
+    pub(super) several: Vec<Oid>,
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Shown {
+    history: bool,
+    review: bool,
+    scope: Scope,
+}
+/// The same answers mean that Git would list the same commits again.
+#[derive(Clone, PartialEq)]
+pub(super) struct Listed {
+    pub tips: Vec<Oid>,
+    pub query: String,
+    pub shallow: Option<[u8; 32]>,
+    pub replacements: Option<[u8; 32]>,
+}
+/// Everything a rebuild would lose. Rows are kept by name, never by number.
+pub(super) struct KeptView {
+    same: bool,
+    focus: Option<Pane>,
+    sidebar: Option<NSPoint>,
+    rows: Vec<(Side, arbor_domain::RepoPath)>,
+    port: Option<Viewport<(Side, arbor_domain::RepoPath)>>,
+    history: Option<HistoryAnchor>,
+    diff: Option<diff::Anchor>,
+    find: Option<Find>,
+}
+struct Find {
+    after: bool,
+    /// The text in the bar while it has the keyboard.
+    typing: Option<Retained<NSString>>,
+}
+
+/// The last one becomes the current row.
+pub(super) fn select_rows(table: &NSTableView, rows: &[usize]) {
+    for (n, row) in rows.iter().enumerate() {
+        let row = objc2_foundation::NSIndexSet::indexSetWithIndex(*row);
+        table.selectRowIndexes_byExtendingSelection(&row, n > 0);
+    }
+}
+fn selected_rows(table: &NSTableView) -> Vec<usize> {
+    let set = table.selectedRowIndexes();
+    let current = table.selectedRow();
+    let mut rows = Vec::new();
+    let mut i = set.firstIndex();
+    while i < table.numberOfRows() as usize {
+        if i as isize != current {
+            rows.push(i);
+        }
+        i = set.indexGreaterThanIndex(i);
+    }
+    if current >= 0 {
+        rows.push(current as usize);
+    }
+    rows
 }
 
 #[derive(Clone, PartialEq)]
@@ -108,13 +165,30 @@ impl Window {
         if let Some(target) = &w.restore_history {
             return Some(target.clone());
         }
-        let table = &self.files.as_ref()?.table;
+        // A panel took the place of the list. The commit is still known.
+        let Some(files) = &self.files else {
+            return Some(HistoryAnchor {
+                id: w
+                    .selected_commit
+                    .clone()
+                    .or_else(|| w.unavailable_commit.clone())?,
+                inspected: Some(w.cursor),
+                parent: w.parent,
+                origin: None,
+                several: Vec::new(),
+            });
+        };
+        let table = &files.table;
         let commit = |i: usize| {
             w.history_data
                 .get(*w.filtered.get(i)?)
                 .map(|c| c.id.clone())
         };
         let row = commit(table.selectedRow() as usize);
+        let several = selected_rows(table)
+            .into_iter()
+            .filter_map(commit)
+            .collect();
         // A write retires the snapshot before its replacement arrives. Pick
         // and Revert have already selected the receipt's new commit, but the
         // old list still displays the source in the previous branch scope.
@@ -133,7 +207,154 @@ impl Window {
             id,
             inspected: Some(w.cursor),
             origin: Viewport::capture(table, commit),
+            several,
         })
+    }
+
+    pub(super) fn kept_view(&self) -> KeptView {
+        let w = &self.work;
+        let now = Shown {
+            history: w.history,
+            review: w.review,
+            scope: w.scope.clone(),
+        };
+        let shown = w.shown.as_ref();
+        let same = self.panel.is_none()
+            && shown.is_some_and(|shown| {
+                (shown.history, shown.review) == (now.history, now.review)
+                    && (!now.history || shown.scope == now.scope)
+            });
+        let change = |i: usize| {
+            let change = w.rows.get(i)?.as_ref()?;
+            Some((change.side, change.path.clone()))
+        };
+        // Back and Forward name another file or commit before they rebuild.
+        let files = self.files.as_ref().filter(|list| {
+            same && !w.history
+                && w.current.as_ref().map(|c| (c.side, c.path.clone()))
+                    == change(list.table.selectedRow() as usize)
+        });
+        let find = |view: &NSTextView| {
+            view.enclosingScrollView()
+                .is_some_and(|scroll| scroll.isFindBarVisible())
+        };
+        KeptView {
+            same,
+            // After a commit the list, not the emptied summary, takes over.
+            // Someone writing a message keeps the keyboard even if Review
+            // closes because the index changed.
+            focus: self.active_pane().filter(|pane| {
+                !w.focus_edits && (same || matches!(pane, Pane::Summary(..) | Pane::Body(..)))
+            }),
+            sidebar: w.refs.as_ref().map(|refs| refs.table.visibleRect().origin),
+            rows: files.map_or_else(Vec::new, |list| {
+                selected_rows(&list.table)
+                    .into_iter()
+                    .filter_map(change)
+                    .collect()
+            }),
+            port: files.and_then(|list| Viewport::capture(&list.table, change)),
+            history: same.then(|| self.history_anchor()).flatten(),
+            // A command that changes the layout has already noted the line to
+            // return to, and a place may still wait for its diff to load.
+            diff: same
+                .then(|| w.anchor.clone().or_else(|| self.refresh_anchor()))
+                .flatten(),
+            find: [(&self.detail, false), (&w.other, true)]
+                .into_iter()
+                .filter(|_| same)
+                .find(|(pane, _)| pane.as_deref().is_some_and(find))
+                .map(|(_, after)| Find {
+                    after,
+                    typing: self
+                        .window
+                        .firstResponder()
+                        .filter(|_| self.active_pane().is_none())
+                        .and_then(|v| v.downcast::<NSTextView>().ok())
+                        .filter(|v| v.isFieldEditor())
+                        .map(|v| v.string()),
+                }),
+        }
+    }
+
+    pub(super) fn restore_view(&mut self, kept: KeptView) {
+        self.work.shown = Some(Shown {
+            history: self.work.history,
+            review: self.work.review,
+            scope: self.work.scope.clone(),
+        });
+        if let (Some(at), Some(refs)) = (kept.sidebar, &self.work.refs) {
+            refs.table.scrollPoint(at);
+        }
+        if !kept.same {
+            self.restore_pane(kept.focus);
+            return;
+        }
+        if self.work.history {
+            if let Some(anchor) = kept.history {
+                self.seek_history(Some(anchor));
+            }
+        } else if let Some(list) = &self.files {
+            let row = |key: &(Side, arbor_domain::RepoPath)| {
+                self.work.rows.iter().position(|row| {
+                    row.as_ref()
+                        .is_some_and(|c| (c.side, &c.path) == (key.0, &key.1))
+                })
+            };
+            let rows: Vec<_> = kept.rows.iter().filter_map(row).collect();
+            // Only if the current file is still listed. Otherwise the rebuilt
+            // list has already chosen another one.
+            if rows.len() > 1 && kept.rows.last().and_then(row) == rows.last().copied() {
+                select_rows(&list.table, &rows);
+            }
+            if let Some(port) = &kept.port
+                && let Some(i) = row(&port.key)
+            {
+                port.apply(&list.table, i);
+            }
+        }
+        // Used only if the same comparison loads again with the same bytes.
+        // With no diff on screen yet, keep the position that is still waiting.
+        if kept.diff.is_some() {
+            self.work.anchor = kept.diff;
+        }
+        if let Some(find) = kept.find {
+            self.show_find(find);
+        }
+        self.restore_pane(kept.focus);
+    }
+
+    /// The bar belongs to the text view, which was just replaced.
+    fn show_find(&self, find: Find) {
+        let view = if find.after {
+            self.work.other.as_ref()
+        } else {
+            self.detail.as_ref()
+        };
+        let Some(view) = view else { return };
+        if let Some(text) = find.typing.as_ref().filter(|text| text.length() > 0) {
+            // The bar starts with the text that apps share for searching.
+            // SAFETY: AppKit provides both constants.
+            let (name, kind) = unsafe { (NSPasteboardNameFind, NSPasteboardTypeString) };
+            let board = NSPasteboard::pasteboardWithName(name);
+            board.clearContents();
+            board.setString_forType(text, kind);
+        }
+        self.window.makeFirstResponder(Some(view));
+        let item = NSMenuItem::new(mt());
+        item.setTag(NSTextFinderAction::ShowFindInterface.0);
+        // SAFETY: NSMenuItem responds to tag and identifies the standard Find command.
+        unsafe { view.performFindPanelAction(Some(&item)) };
+        // Showing the bar selects its text. The next key would replace it.
+        if find.typing.is_some()
+            && let Some(field) = self
+                .window
+                .firstResponder()
+                .and_then(|v| v.downcast::<NSTextView>().ok())
+                .filter(|v| v.isFieldEditor())
+        {
+            field.setSelectedRange(NSRange::new(field.string().length(), 0));
+        }
     }
 
     fn location(&mut self) -> Location {
@@ -201,7 +422,7 @@ impl Window {
         if self.files.is_none() {
             return;
         }
-        self.work.restore_history = target.anchor;
+        self.seek_history(target.anchor);
         if let Some(position) = target.trace {
             self.load_trace(position.request.clone());
             self.work.trace_restore = Some(position);
@@ -255,40 +476,10 @@ impl Window {
     /// Redraw for a newer snapshot without moving the reader or the keyboard.
     /// Builds and editors can change the checkout every second.
     pub(super) fn show_update(&mut self, s: Arc<Snapshot>) {
-        // After a commit the list, not the emptied summary, takes the keyboard.
-        let focus = (!self.work.focus_edits)
-            .then(|| self.active_pane())
-            .flatten();
-        let files = self
-            .files
-            .as_ref()
-            .filter(|_| !self.work.history)
-            .and_then(|list| {
-                Viewport::capture(&list.table, |i| {
-                    let change = self.work.rows.get(i)?.as_ref()?;
-                    Some((change.side, change.path.clone()))
-                })
-            });
-        let place = self.refresh_anchor();
         self.show_changes(s);
         if !self.work.history {
             self.selection_changed();
-            if let Some(port) = files
-                && let Some(list) = &self.files
-                && let Some(i) = self.work.rows.iter().position(|row| {
-                    row.as_ref()
-                        .is_some_and(|c| (c.side, &c.path) == (port.key.0, &port.key.1))
-                })
-            {
-                port.apply(&list.table, i);
-            }
         }
-        // Used only if the same comparison loads again with the same bytes.
-        // With no diff on screen yet, keep the position that is still waiting.
-        if place.is_some() {
-            self.work.anchor = place;
-        }
-        self.restore_pane(focus);
     }
     pub fn remember(&mut self) {
         let point = self.location();

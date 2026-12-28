@@ -1,6 +1,61 @@
 use super::*;
 use arbor_app::operations::{ChangeKind, ChangeReview, Integration, MergeReview};
 impl Transaction<'_> {
+    /// Staged paths whose index and disk versions are the incoming commit's.
+    /// History keeps those, so Abort and Skip need no copy of them, however
+    /// large they are and whatever their type.
+    async fn unchanged_incoming(
+        &self,
+        op: Operation,
+    ) -> Result<std::collections::BTreeSet<RepoPath>> {
+        let s = &self.plan.expected;
+        let mut paths = std::collections::BTreeSet::new();
+        let source = match op {
+            Operation::Merge => s.merge_parent.as_ref().map(|id| id.full().to_owned()),
+            Operation::Revert => s
+                .sequence_commit
+                .as_ref()
+                .map(|id| format!("{}^", id.full())),
+            _ => s.sequence_commit.as_ref().map(|id| id.full().to_owned()),
+        };
+        let Some(source) = source else {
+            return Ok(paths);
+        };
+        // A reverted root commit has no parent. Protect every path then.
+        let Ok(differs) = self
+            .read(&[
+                "diff-index",
+                "--cached",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                &source,
+                "--",
+            ])
+            .await
+        else {
+            ensure!(!self.token.canceled(), "Canceled");
+            return Ok(paths);
+        };
+        for change in &s.status.changes {
+            if change.side == Side::Staged {
+                paths.insert(change.path.clone());
+            }
+        }
+        for change in s.status.changes.iter().filter(|c| c.side != Side::Staged) {
+            paths.remove(&change.path);
+        }
+        for name in differs.split(|b| *b == 0).filter(|name| !name.is_empty()) {
+            if let Some(path) = RepoPath::new(name) {
+                paths.remove(&path);
+            }
+        }
+        paths.retain(|path| {
+            !s.features.skipped.contains(path) && !s.features.assumed_changes.contains(path)
+        });
+        Ok(paths)
+    }
+
     pub(super) async fn integrate(&mut self, step: &Integration) -> Result<String> {
         let s = &self.plan.expected;
         let head = s.status.head.as_ref().context("Missing HEAD")?;
@@ -45,6 +100,8 @@ impl Transaction<'_> {
                     "--no-autostash",
                     "--no-edit",
                     "--no-ff",
+                    "--no-log",
+                    "--no-stat",
                     "-m",
                     message,
                     id.full(),
@@ -92,10 +149,7 @@ impl Transaction<'_> {
                     ensure!(s.skip_allowed(), "No verified commit can be skipped.");
                 }
                 if step == &Integration::Continue {
-                    ensure!(
-                        s.continue_allowed(),
-                        "Check the active operation and resolve any remaining conflicts first."
-                    );
+                    ensure!(s.continue_allowed(), "{}", s.continue_issue());
                 }
                 let command = match op {
                     Operation::Merge => "merge",
@@ -152,15 +206,25 @@ impl Transaction<'_> {
                             _ => None,
                         })
                         .collect();
+                    let incoming = self.unchanged_incoming(op).await?;
                     for path in paths {
                         if vacated.contains(path) && files::is_folder(&s.repo, path) {
                             folders.push(path.clone());
                             continue;
                         }
-                        let expected = if files::vacant(&s.repo, path)? {
+                        // The incoming commit keeps this exact version.
+                        if incoming.contains(path) && !vacated.contains(path) {
+                            continue;
+                        }
+                        let expected = if files::absent(&s.repo, path)? {
                             None
                         } else {
-                            let file = files::Regular::read(&s.repo, path)?;
+                            let file = files::Regular::read(&s.repo, path).map_err(|error| {
+                                anyhow::anyhow!(
+                                    "Could not back up {} first. {error} Save it elsewhere, then use Git to finish this step.",
+                                    path.display()
+                                )
+                            })?;
                             self.protect_file(path, file.mode, &file.bytes)?;
                             if vacated.contains(path) {
                                 untracked.get_or_insert(path);
@@ -191,7 +255,7 @@ impl Transaction<'_> {
                     let prepared = s.prepared_message.as_deref().unwrap_or_default();
                     input = arbor_app::message::prepared_text(prepared).into_bytes();
                     ensure!(!input.trim_ascii().is_empty(), "Enter a commit message.");
-                    let mut commit = vec!["commit", "--cleanup=verbatim"];
+                    let mut commit = vec!["commit", "--quiet", "--cleanup=verbatim"];
                     if s.identity.as_ref().is_some_and(|i| i.signing_enabled()) {
                         commit.push("--gpg-sign");
                     }
@@ -261,7 +325,7 @@ impl Transaction<'_> {
             }
             for (path, expected) in originals {
                 let unchanged = match expected {
-                    None => files::vacant(&s.repo, path)?,
+                    None => files::absent(&s.repo, path)?,
                     Some(stamp) => files::Regular::read(&s.repo, path)
                         .is_ok_and(|current| current.restore_check(s.index) == stamp),
                 };

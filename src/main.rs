@@ -15,12 +15,77 @@ fn main() {
     }
     desktop()
 }
+#[cfg(all(target_os = "macos", debug_assertions))]
+fn view_probe() {
+    use std::{fmt::Write, os::unix::fs::PermissionsExt, sync::Arc};
+    let f = arbor_fixtures::Fixture::new("sha1");
+    let body = |mark: &str| {
+        (0..300).fold(String::new(), |mut text, i| {
+            let end = if i % 2 == 0 { mark } else { "" };
+            writeln!(text, "line {i}{end}").unwrap();
+            text
+        })
+    };
+    f.write("long.txt", body(""));
+    f.write("other.txt", "0\n");
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-m", "Base"]);
+    let mut commits = String::new();
+    for i in 0..320 {
+        write!(commits, "commit refs/heads/main\ncommitter Casey Park <casey@example.invalid> {} +0000\ndata <<END\nstep {i}\nEND\n", 1_700_000_000 + i).unwrap();
+        if i == 0 {
+            commits.push_str("from refs/heads/main^0\n");
+        }
+        commits.push('\n');
+    }
+    let input = f.home().join("commits");
+    std::fs::write(&input, commits).unwrap();
+    let status = f
+        .command()
+        .args(["fast-import", "--quiet", "--force"])
+        .stdin(std::fs::File::open(&input).unwrap())
+        .status();
+    assert!(status.unwrap().success());
+    let refs = f.home().join("refs");
+    let tip = String::from_utf8(f.git(&["rev-parse", "HEAD"])).unwrap();
+    let rows = (0..80).fold(String::new(), |mut text, i| {
+        writeln!(text, "create refs/heads/topic-{i:02} {}", tip.trim()).unwrap();
+        text
+    });
+    std::fs::write(&refs, rows).unwrap();
+    let status = f
+        .command()
+        .args(["update-ref", "--stdin"])
+        .stdin(std::fs::File::open(&refs).unwrap())
+        .status();
+    assert!(status.unwrap().success());
+    f.write("other.txt", "stashed\n");
+    f.git(&["stash"]);
+    f.write("long.txt", body(" changed"));
+    f.write("other.txt", "edited\n");
+    let repo = Arc::new(arbor_git::inspect(&f.root).unwrap());
+    let git = arbor_git::Runner::isolated(f.home()).unwrap();
+    let store = arbor_store::Database::open(&f.home().join("data")).unwrap();
+    arbor_macos::view_probe::run(git, store, repo, |name, on| {
+        if name == "locked" {
+            let mode = if on { 0o644 } else { 0o000 };
+            let path = f.root.join("another");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        } else {
+            f.write(name, "written by a build\n");
+        }
+    });
+}
 #[cfg(target_os = "macos")]
 fn desktop() {
     #[cfg(debug_assertions)]
     arbor_macos::receiver_if_fixture();
     let arg = std::env::args_os().nth(1);
     let mode = arg.as_deref().and_then(std::ffi::OsStr::to_str);
+    #[cfg(debug_assertions)]
+    if mode == Some("--view-probe") {
+        return view_probe();
+    }
     if cfg!(debug_assertions)
         && matches!(
             mode,

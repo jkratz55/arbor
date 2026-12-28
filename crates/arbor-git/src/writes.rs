@@ -522,8 +522,16 @@ impl Transaction<'_> {
             _ => None,
         };
         ensure!(
-            resolving.is_some() || now.features.conversion_rules == s.features.conversion_rules,
+            resolving.is_some()
+                || (now.features.conversion_rules == s.features.conversion_rules
+                    && s.features.same_attributes(&now.features)),
             "Git file conversion rules changed. Refresh and review again."
+        );
+        // Committing uses only the index. An edit to another file, or a new
+        // one, must not revoke the approval through its own attributes.
+        let committing = matches!(
+            self.plan.action,
+            Action::CommitIndex { .. } | Action::Commit { .. }
         );
         ensure!(
             now.status.head == s.status.head
@@ -532,6 +540,9 @@ impl Transaction<'_> {
                 && match resolving {
                     Some(path) =>
                         now.features.aliases.contains(path) == s.features.aliases.contains(path),
+                    None if committing => {
+                        now.features.staged(&now.status) == s.features.staged(&s.status)
+                    }
                     None => now.features == s.features,
                 }
                 && now.operation == s.operation
@@ -574,10 +585,7 @@ impl Transaction<'_> {
                 entries(&now) == entries(s),
                 "This conflict changed. Reload it before saving."
             );
-        } else if !matches!(
-            self.plan.action,
-            Action::CommitIndex { .. } | Action::Commit { .. }
-        ) {
+        } else if !committing {
             ensure!(
                 now.status == s.status,
                 "Working copy changed. Refresh and review again."
@@ -602,24 +610,32 @@ impl Transaction<'_> {
     /// Git reports a failing post-checkout hook like a failed switch, although
     /// the checkout is complete. Look at the result before reporting either.
     async fn switch(&self, args: &[&str], expected: &Head) -> Result<&'static str> {
-        let Err(error) = self.run(args, &[]).await else {
-            return Ok("");
+        let problem = match self.run(args, &[]).await {
+            Err(error) if self.token.canceled() => return Err(error),
+            result => result.err(),
         };
-        if self.token.canceled() {
-            return Err(error);
-        }
-        let Ok(now) = self.current().await else {
-            return Err(error);
+        let now = match self.current().await {
+            Ok(now) => now,
+            Err(error) => return Err(problem.unwrap_or(error)),
         };
         if now.status.head.as_ref() != Some(expected) || now.operation != Operation::Idle {
-            return Err(error);
+            return Err(problem.unwrap_or_else(|| anyhow::anyhow!("Switch could not be verified.")));
         }
-        ensure!(
-            tracked_clean(&now),
-            "Git switched to {} but reported a problem, and some files differ from that branch. {error}",
-            expected.label()
-        );
-        Ok(HOOK_FAILED)
+        // Git moves HEAD and exits normally even if it could not replace a
+        // file. The old contents would then look like edits to this branch.
+        if let Some(left) = now
+            .status
+            .changes
+            .iter()
+            .find(|c| c.code != b'?' && !c.submodule)
+        {
+            bail!(
+                "Git switched to {}, but some files differ from that branch, such as {}. They may still hold the previous version. Review them in Changes before you commit.",
+                expected.label(),
+                left.path.display()
+            );
+        }
+        Ok(if problem.is_some() { HOOK_FAILED } else { "" })
     }
     async fn clean_checkout(&self, repo: &Checkout) -> bool {
         !self.token.canceled()
@@ -876,7 +892,7 @@ impl Transaction<'_> {
                     parents,
                     author,
                 });
-                let mut args = vec!["commit", cleanup];
+                let mut args = vec!["commit", "--quiet", cleanup];
                 if amend {
                     args.push("--amend");
                 }

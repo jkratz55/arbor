@@ -205,6 +205,31 @@ pub fn patch_editor(
     )
 }
 
+/// Code reads from left to right whatever its first letter is, and a tab
+/// advances to the next multiple of four columns after the line number. The
+/// default style starts a new row at every tab beyond its last stop.
+pub(super) fn code_rows(style: &NSMutableParagraphStyle, prefix: usize) {
+    use objc2::AnyThread;
+    use objc2_foundation::NSArray;
+    let font = NSFont::monospacedSystemFontOfSize_weight(code_size(), 0.);
+    let column = font.maximumAdvancement().width;
+    let stops = (1..=128)
+        .map(|n| {
+            // SAFETY: an empty options dictionary holds no value to check.
+            unsafe {
+                NSTextTab::initWithTextAlignment_location_options(
+                    NSTextTab::alloc(),
+                    NSTextAlignment::Left,
+                    (prefix + 4 * n) as f64 * column,
+                    &objc2_foundation::NSDictionary::new(),
+                )
+            }
+        })
+        .collect::<Vec<_>>();
+    style.setTabStops(Some(&NSArray::from_retained_slice(&stops)));
+    style.setDefaultTabInterval(4. * column);
+    style.setBaseWritingDirection(NSWritingDirection::LeftToRight);
+}
 /// Names on disk can hold characters that hide or reorder the text around them.
 pub(super) fn folder_name(repo: &arbor_domain::Checkout) -> String {
     use std::os::unix::ffi::OsStrExt;
@@ -247,6 +272,10 @@ pub(super) fn mount_editor(
         code_size(),
         0.,
     )));
+    let rows = NSMutableParagraphStyle::new();
+    code_rows(&rows, 0);
+    text.setDefaultParagraphStyle(Some(&rows));
+    text.setBaseWritingDirection(NSWritingDirection::LeftToRight);
     text.setAccessibilityLabel(Some(&ns(description)));
     scroll.setDocumentView(Some(&text));
     text

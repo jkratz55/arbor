@@ -60,6 +60,8 @@ struct Kept {
     /// UTF-16 selections of the first and second pane.
     selections: [Vec<Range<usize>>; 2],
     lengths: [usize; 2],
+    /// Reading position along long lines.
+    x: [f64; 2],
 }
 
 /// Document-space top of the given record in a TextKit 1 diff.
@@ -246,6 +248,7 @@ impl Document {
             for (left, right) in patch.aligned().lines {
                 if let (Some(i), Some(j)) = (left, right)
                     && i != j
+                    && records[i].starts_with('-')
                 {
                     let [a, b] =
                         arbor_domain::alignment::changed_spans(&records[i][1..], &records[j][1..]);
@@ -450,6 +453,7 @@ impl Styles {
             paragraph.setMinimumLineHeight(code_size() + 11.);
         }
         paragraph.setHeadIndent(code_size() * 7.2);
+        code_rows(&paragraph, if split { 7 } else { 13 });
         let all = NSRange::new(0, offset);
         let font = NSFont::monospacedSystemFontOfSize_weight(code_size(), 0.);
         let small = NSFont::monospacedSystemFontOfSize_weight(code_size() - 2., 0.);
@@ -458,6 +462,7 @@ impl Styles {
         strip.setMinimumLineHeight(code_size() + 14.);
         strip.setHeadIndent(32.);
         strip.setTailIndent(-114.);
+        code_rows(&strip, 0);
         let raise = objc2_foundation::NSNumber::new_i32(5);
         let text = NSColor::textColor();
         let muted = NSColor::secondaryLabelColor();
@@ -717,7 +722,7 @@ impl Window {
     }
 
     pub fn capture_anchor(&mut self) {
-        self.work.anchor = self.diff_position(true);
+        self.work.anchor = self.kept_anchor(true);
     }
 
     pub(super) fn diff_position(&self, restore_focus: bool) -> Option<Anchor> {
@@ -757,27 +762,36 @@ impl Window {
 
     /// The reading position and selections, for the same view after a refresh.
     pub(super) fn refresh_anchor(&self) -> Option<Anchor> {
-        let mut anchor = self.diff_position(false)?;
+        self.kept_anchor(false)
+    }
+    fn kept_anchor(&self, restore_focus: bool) -> Option<Anchor> {
+        let mut anchor = self.diff_position(restore_focus)?;
         let panes = [self.detail.as_deref(), self.work.other.as_deref()];
         let mut kept = Kept {
             marks: panes[0].and_then(gutter::selected),
             selections: [Vec::new(), Vec::new()],
             lengths: [0; 2],
+            x: [0.; 2],
         };
         for (i, pane) in panes.into_iter().enumerate() {
             if let Some(view) = pane {
                 kept.selections[i] = gutter::ranges(view).collect();
                 kept.lengths[i] = view.string().length();
+                kept.x[i] = view.visibleRect().origin.x;
             }
         }
         anchor.kept = Some(kept);
         Some(anchor)
     }
 
-    fn restore_kept(&self, kept: &Kept) {
+    /// False if the same diff is now laid out differently.
+    fn restore_kept(&self, kept: &Kept) -> bool {
         let panes = [self.detail.as_deref(), self.work.other.as_deref()];
+        if panes.map(|pane| pane.map_or(0, |v| v.string().length())) != kept.lengths {
+            return false;
+        }
         for (i, pane) in panes.into_iter().enumerate() {
-            let Some(view) = pane.filter(|v| v.string().length() == kept.lengths[i]) else {
+            let Some(view) = pane else {
                 continue;
             };
             let ranges = kept.selections[i]
@@ -796,6 +810,7 @@ impl Window {
         if let (Some(marks), Some(view)) = (&kept.marks, panes[0]) {
             gutter::restore(view, marks);
         }
+        true
     }
 
     pub fn restore_anchor(&mut self, patch: &Patch) -> bool {
@@ -808,9 +823,7 @@ impl Window {
         {
             return false;
         }
-        if let Some(kept) = &anchor.kept {
-            self.restore_kept(kept);
-        }
+        let kept = anchor.kept.as_ref().filter(|kept| self.restore_kept(kept));
         let doc = &self.work.document;
         for right in [anchor.right, !anchor.right] {
             let (editor, lines) = if right {
@@ -825,7 +838,7 @@ impl Window {
                     self.window.makeFirstResponder(Some(editor));
                 }
                 let cursor = NSRange::new(range.start, 0);
-                if anchor.kept.is_none() {
+                if kept.is_none() {
                     editor.setSelectedRange(cursor);
                 }
                 editor.scrollRangeToVisible(cursor);
@@ -842,6 +855,12 @@ impl Window {
                 if let (Some(left), Some(after)) = (&self.detail, &self.work.other) {
                     let peer = if right { left } else { after };
                     scroll_to(peer, self.work.sync_y);
+                }
+                for (i, pane) in [&self.detail, &self.work.other].into_iter().enumerate() {
+                    if let (Some(kept), Some(view)) = (kept, pane) {
+                        let y = view.visibleRect().origin.y;
+                        view.scrollPoint(NSPoint::new(kept.x[i], y));
+                    }
                 }
                 return true;
             }

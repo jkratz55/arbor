@@ -8,6 +8,36 @@ use arbor_app::operations::{
 fn mapping(remote: &str) -> String {
     format!("+refs/heads/*:refs/remotes/{remote}/*")
 }
+/// Branches which a disk that ignores letter case cannot store next to an
+/// earlier one, either as the same file or as a file and a folder.
+fn overlapping(names: &[&str]) -> Vec<(String, String)> {
+    use std::collections::HashMap;
+    let mut files: HashMap<Vec<u8>, &str> = HashMap::new();
+    let mut folders: HashMap<Vec<u8>, &str> = HashMap::new();
+    let mut skipped = Vec::new();
+    for name in names {
+        let mut key = Vec::new();
+        crate::aliases::fold(name.as_bytes(), &mut key);
+        let parents = || {
+            let ends = key.iter().enumerate().filter(|(_, b)| **b == b'/');
+            ends.map(|(end, _)| key[..end].to_vec())
+        };
+        let taken = files
+            .get(&key)
+            .or_else(|| folders.get(&key))
+            .copied()
+            .or_else(|| parents().find_map(|parent| files.get(&parent).copied()));
+        if let Some(kept) = taken {
+            skipped.push(((*name).to_owned(), kept.to_owned()));
+            continue;
+        }
+        for parent in parents() {
+            folders.entry(parent).or_insert(name);
+        }
+        files.insert(key, name);
+    }
+    skipped
+}
 impl Runner {
     pub(crate) async fn config(
         &self,
@@ -398,6 +428,69 @@ impl Transaction<'_> {
             _ => error,
         }
     }
+    async fn fetch(&self, p: &RemotePlan, without: &[(String, String)]) -> Result<()> {
+        let map = mapping(&p.remote);
+        let without: Vec<_> = without
+            .iter()
+            .map(|(name, _)| format!("^refs/heads/{name}"))
+            .collect();
+        let mut args = vec![
+            "fetch",
+            "--progress",
+            "--atomic",
+            "--no-tags",
+            "--no-prune",
+            "--no-recurse-submodules",
+            "--refmap=",
+            "--",
+            &p.remote,
+            &map,
+        ];
+        args.extend(without.iter().map(String::as_str));
+        self.send_to(&p.url, &args).await.map(drop)
+    }
+    /// An atomic fetch fails as a whole if two server branches would be one
+    /// file here. Pick the ones to leave out, each with the branch kept.
+    async fn same_names(&self, p: &RemotePlan) -> Option<Vec<(String, String)>> {
+        let s = &self.plan.expected;
+        if self.token.canceled() || s.repo.common.canonical.join("reftable").is_dir() {
+            return None;
+        }
+        let ignores_case = self
+            .git
+            .config(self.root(), "core.ignorecase", &self.token)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        if !ignores_case {
+            return None;
+        }
+        let listing = self
+            .git
+            .read(
+                self.root(),
+                &["ls-remote", "--heads", "--refs", "--", &p.url],
+                &self.token,
+            )
+            .await
+            .ok()?;
+        let prefix = format!("refs/remotes/{}/", p.remote);
+        let mut names: Vec<_> = listing
+            .split(|b| *b == b'\n')
+            .filter_map(|row| {
+                let name = row.split(|b| *b == b'\t').nth(1)?;
+                std::str::from_utf8(name.strip_prefix(b"refs/heads/")?).ok()
+            })
+            .collect();
+        // Keep what this checkout already tracks.
+        names.sort_by_key(|name| {
+            let full = format!("{prefix}{name}");
+            !s.refs.iter().any(|r| r.name == full.as_bytes())
+        });
+        let skipped = overlapping(&names);
+        (!skipped.is_empty()).then_some(skipped)
+    }
     pub(super) async fn transfer(&mut self, p: &RemotePlan) -> Result<String> {
         let s = &self.plan.expected;
         ensure!(
@@ -426,30 +519,41 @@ impl Transaction<'_> {
                     == p.url,
                 "Fetch URL changed. Review again."
             );
-            self.send_to(
-                &p.url,
-                &[
-                    "fetch",
-                    "--progress",
-                    "--atomic",
-                    "--no-tags",
-                    "--no-prune",
-                    "--no-recurse-submodules",
-                    "--refmap=",
-                    "--",
-                    &p.remote,
-                    &mapping(&p.remote),
-                ],
-            )
-            .await
-            .map_err(|error| self.blocked_fetch(p, error))?;
+            let skipped = match self.fetch(p, &[]).await {
+                Ok(()) => Vec::new(),
+                Err(error) => match self.same_names(p).await {
+                    Some(skipped) => {
+                        ensure!(
+                            p.kind == Transfer::Fetch
+                                || !skipped.iter().any(|(name, _)| *name == p.target),
+                            "This disk ignores letter case, so it cannot track {} next to a branch with the same letters. Rename one on the server, or clone to a case-sensitive volume.",
+                            p.target
+                        );
+                        self.fetch(p, &skipped)
+                            .await
+                            .map_err(|error| self.blocked_fetch(p, error))?;
+                        skipped
+                    }
+                    None => return Err(self.blocked_fetch(p, error)),
+                },
+            };
             let now = self.current().await?;
             ensure!(
                 now.status.head == s.status.head && now.index == s.index,
                 "Checkout changed during fetch."
             );
             if p.kind == Transfer::Fetch {
-                return Ok(format!("Fetched {}", p.remote));
+                return Ok(match skipped.first() {
+                    None => format!("Fetched {}", p.remote),
+                    Some((name, kept)) => format!(
+                        "Fetched {}, except {name}{}. This disk ignores letter case and already tracks {kept}.",
+                        p.remote,
+                        match skipped.len() {
+                            1 => String::new(),
+                            n => format!(" and {} more", n - 1),
+                        }
+                    ),
+                });
             }
             let old = s
                 .status
@@ -520,6 +624,7 @@ impl Transaction<'_> {
                     "--no-overwrite-ignore",
                     "--ff-only",
                     "--no-autostash",
+                    "--no-stat",
                     target.tip.full(),
                 ],
                 &[],

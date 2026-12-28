@@ -261,8 +261,9 @@ pub enum Query {
     Probe,
     Inspect(PathBuf),
     Status(Arc<Checkout>),
-    /// A refresh the user asked for. Repeat scans that were given up earlier.
-    Rescan(Arc<Checkout>),
+    /// A refresh the user asked for. Repeat scans that were given up earlier,
+    /// and let Git save the file times it checks, unless a write is running.
+    Rescan(Arc<Checkout>, bool),
 }
 impl Query {
     fn slot(&self) -> Slot {
@@ -315,7 +316,7 @@ impl Query {
             Self::Local(Local::Privacy(_)) => Slot::Privacy,
             Self::Local(_) => Slot::Local,
             Self::Inspect(_) => Slot::Library,
-            Self::Status(_) | Self::Rescan(_) => Slot::Status,
+            Self::Status(_) | Self::Rescan(..) => Slot::Status,
         }
     }
 }
@@ -583,6 +584,8 @@ pub fn commands() -> Vec<Descriptor> {
     .collect()
 }
 
+const SLOW_STATUS: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// One runtime for all windows. Each session has its own bounded UI inbox.
 #[derive(Clone)]
 struct Delivery {
@@ -628,6 +631,10 @@ impl Service {
             let revision = revision.clone();
             handle.spawn(async move {
                     let stop=cancel.clone();
+                    let slow=match &query {
+                        Query::Status(repo)=>Some((repo.clone(),git.clone(),policy.clone())),
+                        _=>None,
+                    };
                     // A panic must still produce an answer. Without one the
                     // window waits forever and can neither close nor quit.
                     let task=tokio::spawn(async move {
@@ -841,6 +848,7 @@ impl Service {
                             revision.fetch_add(1,Ordering::Release);
                             Answer::Inspected(Arc::new(result?))
                         } else {
+                            let (query,_idle)=policy.settle(query);
                             git.read(query, cancel.clone()).await?
                         };
                         if let Answer::Unversioned(path, folder)=answer {
@@ -888,6 +896,14 @@ impl Service {
                     if !cancel.canceled() || matches!(key.slot, Slot::Setup | Slot::Write) {
                         tx.send(Event { key, result, elapsed:start.elapsed() }).await;
                     }
+                    // Every later read would be as slow. Save the file times
+                    // Git just checked, once, after the answer is on screen.
+                    if start.elapsed()>=SLOW_STATUS && !cancel.canceled()
+                        && let Some((repo,git,policy))=slow && policy.first_slow(&repo.git_dir)
+                        && let (Query::Rescan(repo,true),_idle)=policy.settle(Query::Rescan(repo,true))
+                    {
+                        let _=git.read(Query::Rescan(repo,true),Cancellation::default()).await;
+                    }
                 });
         });
         Ok(Self {
@@ -909,6 +925,7 @@ impl Service {
             config: self.config.clone(),
             group: None,
             revision: std::sync::atomic::AtomicU64::new(0),
+            rest: Default::default(),
             library_revision: self.library_revision.clone(),
             seen_library: self.library_revision.load(Ordering::Acquire),
             requests: Requests::new(window),
@@ -936,6 +953,8 @@ pub struct Session {
     config: Vec<PathBuf>,
     group: Option<Arc<scheduler::Repository>>,
     revision: std::sync::atomic::AtomicU64,
+    /// No automatic refresh before this.
+    rest: std::cell::Cell<Option<std::time::Instant>>,
     requests: Requests,
     dispatch: Dispatch,
     delivery: Delivery,
@@ -962,12 +981,23 @@ impl Session {
         ));
     }
     pub fn activated(&self) {
+        // Someone is looking now.
+        self.rest.set(None);
         if let Some(watch) = &self.watch {
             watch.hint();
         }
     }
     pub fn changed(&self) -> bool {
         if self.pending(Slot::Write) || self.pending(Slot::Status) {
+            return false;
+        }
+        // Leave a large repository idle at least twice as long as it takes to
+        // read, however often its files change. The change is not forgotten.
+        if self
+            .rest
+            .get()
+            .is_some_and(|until| std::time::Instant::now() < until)
+        {
             return false;
         }
         let shared = self.group.as_ref().is_some_and(|g| {
@@ -1064,6 +1094,10 @@ impl Session {
             if self.requests.accept(event.key) {
                 self.diagnostics
                     .record(event.key.slot, event.elapsed, &event.result);
+                if event.key.slot == Slot::Status {
+                    let pause = (event.elapsed * 2).min(std::time::Duration::from_secs(10));
+                    self.rest.set(Some(std::time::Instant::now() + pause));
+                }
                 return Some((event.key.slot, event.result));
             }
         }

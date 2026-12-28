@@ -65,8 +65,9 @@ impl Window {
     pub fn replay_command(&mut self, tag: isize) {
         let Some(p) = &mut self.panel else { return };
         if tag == REFRESH {
-            self.end_panel();
-            self.refresh();
+            // Look again without giving up the plan. If Git changed, the panel
+            // says so and stops offering to start it.
+            self.rescan();
             return;
         }
         let Mode::Replay(series) = &mut p.mode else {
@@ -207,6 +208,35 @@ impl Window {
         if let Some(s) = &self.snapshot {
             p.update(s)
         }
+    }
+}
+
+/// Anything that takes effort to enter again.
+fn edited(series: &Series) -> bool {
+    series
+        .steps
+        .iter()
+        .any(|step| step.verb != Verb::Pick || step.message.is_some())
+        || !series
+            .steps
+            .iter()
+            .map(|step| &step.id)
+            .eq(&series.original)
+}
+
+impl Window {
+    /// True unless the user wants to keep working on an edited plan.
+    pub(super) fn leaves_plan(&self) -> bool {
+        let Some(Mode::Replay(series)) = self.panel.as_ref().map(|p| &p.mode) else {
+            return true;
+        };
+        self.probe
+            || !edited(series)
+            || ask(
+                "Discard this rebase plan?",
+                "The order, actions and messages you changed will be lost. No commits have changed.",
+                &["Keep Editing", "Discard Plan"],
+            ) == 1
     }
 }
 

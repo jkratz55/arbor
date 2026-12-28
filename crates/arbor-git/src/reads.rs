@@ -331,7 +331,7 @@ mod tests {
             let runner = Runner::isolated(f.home()).unwrap();
             let c = Cancellation::default();
             let repo = inspect(&f.root).unwrap();
-            let (status, _) = runner.status(&repo, &c).await.unwrap();
+            let (status, ..) = runner.status(&repo, &c).await.unwrap();
             for change in &status.changes {
                 let patch = runner
                     .patch(&repo, Comparison::Change(change.clone()), &c)

@@ -5,10 +5,36 @@ const REORDER: char = '⇄';
 const INVISIBLE: char = '◌';
 const TAG: char = '🏷';
 
-/// Joiners are ordinary inside emoji and many scripts. Next to ASCII they only
-/// make two different identifiers look the same.
-fn expected_joiner(before: Option<char>, after: Option<char>) -> bool {
-    before.is_some_and(|c| !c.is_ascii()) && after.is_none_or(|c| !c.is_ascii())
+/// Joiners are ordinary inside emoji and many scripts, also at the end of a
+/// word. Between ASCII letters they only make two identifiers look the same.
+fn expected_joiner(c: char, before: Option<char>, after: Option<char>) -> bool {
+    let Some(before) = before else {
+        return false;
+    };
+    if before.is_ascii() {
+        // A Persian suffix on a Latin word or a number.
+        return c == '\u{200c}'
+            && before.is_ascii_alphanumeric()
+            && after.is_some_and(|c| !c.is_ascii() && c.is_alphabetic());
+    }
+    !before.is_whitespace() && after.is_none_or(|c| !c.is_ascii_alphanumeric())
+}
+
+/// Scripts written without spaces mark word breaks with U+200B.
+fn unspaced(c: char) -> bool {
+    matches!(
+        c,
+        '\u{e00}'..='\u{eff}'
+            | '\u{1000}'..='\u{109f}'
+            | '\u{1780}'..='\u{17ff}'
+            | '\u{19e0}'..='\u{19ff}'
+            | '\u{a9e0}'..='\u{a9ff}'
+            | '\u{aa60}'..='\u{aa7f}'
+    )
+}
+
+fn mongolian(c: char) -> bool {
+    matches!(c, '\u{1820}'..='\u{18aa}')
 }
 
 fn ideograph(c: char) -> bool {
@@ -51,7 +77,9 @@ fn mark(c: char, before: Option<char>, after: Option<char>, flag: bool) -> Optio
         '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {
             Some(REORDER)
         }
-        '\u{200c}' | '\u{200d}' if expected_joiner(before, after) => None,
+        '\u{200c}' | '\u{200d}' if expected_joiner(c, before, after) => None,
+        '\u{200b}' if before.is_some_and(unspaced) && after.is_some_and(unspaced) => None,
+        '\u{180e}' if before.is_some_and(mongolian) && after.is_some_and(mongolian) => None,
         // Part of a decomposed Hangul syllable, but blank on its own.
         '\u{115f}' | '\u{1160}'
             if before.is_some_and(hangul_part) || after.is_some_and(hangul_part) =>
@@ -127,6 +155,9 @@ mod tests {
             ("\u{feff}using", "◌using"),
             ("const \u{3164} = \u{ffa0}", "const ◌ = ◌"),
             ("ok\u{e0100}\u{e0101}", "ok🏷🏷"),
+            ("a\u{200c}b c\u{200d} d", "a◌b c◌ d"),
+            ("п\u{200c}ath", "п◌ath"),
+            ("ไทย\u{200b}x", "ไทย◌x"),
             ("// ok ✨\u{e0041}\u{e0042}", "// ok ✨🏷🏷"),
             ("🏴\u{e0067}x\u{e0067}", "🏴\u{e0067}x🏷"),
             ("a\u{206a}b\u{fe0f}", "a◌b◌"),
@@ -154,6 +185,13 @@ mod tests {
             "1️⃣ ☺️ ❤️‍🔥 葛󠄀",
             "\u{1112}\u{1161}\u{11ab} \u{115f}\u{1161}",
             "ᠠ᠋",
+            "فایل PDF\u{200c}ها دهه 90\u{200c}ها",
+            "ಕಂಪ್ಯೂಟರ್\u{200c} ಬಳಕೆ",
+            "ఇంటర్నెట్\u{200c}.",
+            "അവന്\u{200d} വന്നു",
+            "ភាសា\u{200b}ខ្មែរ",
+            "ภาษา\u{200b}ไทย",
+            "\u{182a}\u{180e}\u{1820}",
         ] {
             assert_eq!(characters(text).collect::<String>(), text);
             assert!(!has_hidden(text), "{text:?}");

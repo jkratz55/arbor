@@ -94,7 +94,7 @@ mod tests {
         let git = Runner::isolated(f.home()).unwrap();
         let repo = inspect(&f.root).unwrap();
         let token = Cancellation::default();
-        let (status, _) = git.status(&repo, &token).await.unwrap();
+        let (status, ..) = git.status(&repo, &token).await.unwrap();
         let observe = || nested(&repo, &status, &token).unwrap();
         let original = observe();
         f.write("src/.gitignore", "ignored\n");

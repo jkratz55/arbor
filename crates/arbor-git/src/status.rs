@@ -307,7 +307,11 @@ impl Porcelain {
     }
 }
 
-pub(super) fn operation(repo: &Checkout, status: &Status) -> Operation {
+/// Commits which name a paused operation. The reftable format keeps these as
+/// refs, not as files. Empty for the ordinary format.
+pub(super) type Heads = Vec<(&'static str, Oid)>;
+
+pub(super) fn operation(repo: &Checkout, status: &Status, heads: &Heads) -> Operation {
     // With no index Git compares a populated HEAD to the empty tree. An
     // intentional removal of the last tracked path still has an index file.
     // Only use the checkout-specific index, including in linked worktrees.
@@ -326,7 +330,9 @@ pub(super) fn operation(repo: &Checkout, status: &Status) -> Operation {
     {
         return Operation::MissingIndex;
     }
-    let exists = |name: &str| repo.git_dir.canonical.join(name).exists();
+    let exists = |name: &str| {
+        repo.git_dir.canonical.join(name).exists() || heads.iter().any(|(head, _)| *head == name)
+    };
     // A range started outside Arbor can leave CHERRY_PICK_HEAD or
     // REVERT_HEAD for just the current item. Continue, Skip or Abort there
     // would also act on other commits that were never reviewed here.
@@ -407,7 +413,7 @@ impl Runner {
         &self,
         repo: &Checkout,
         token: &Cancellation,
-    ) -> Result<(Status, Operation)> {
+    ) -> Result<(Status, Operation, Heads)> {
         verify(repo)?;
         let root = &repo.root.canonical;
         let check = self
@@ -418,7 +424,7 @@ impl Runner {
             "Git directory changed. Please reopen."
         );
         if repo.bare {
-            return Ok((Status::default(), Operation::Idle));
+            return Ok((Status::default(), Operation::Idle, Vec::new()));
         }
         let check = self
             .read(root, &["rev-parse", "--show-toplevel"], token)
@@ -466,7 +472,7 @@ impl Runner {
         repo: &Checkout,
         token: &Cancellation,
         scan: Untracked,
-    ) -> Result<(Status, Operation)> {
+    ) -> Result<(Status, Operation, Heads)> {
         let root = &repo.root.canonical;
         let mut parser = Porcelain::default();
         let mut failed = false;
@@ -519,8 +525,34 @@ impl Runner {
                 status.changes.push(untracked(name)?);
             }
         }
-        let operation = operation(repo, &status);
-        Ok((status, operation))
+        let heads = self.stored_heads(repo, token).await?;
+        let operation = operation(repo, &status, &heads);
+        Ok((status, operation, heads))
+    }
+    async fn stored_heads(&self, repo: &Checkout, token: &Cancellation) -> Result<Heads> {
+        const NAMES: [&str; 3] = ["CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD"];
+        if !repo.common.canonical.join("reftable").is_dir() {
+            return Ok(Vec::new());
+        }
+        let input = NAMES.map(|name| format!("{name}\n")).concat();
+        let found = self
+            .run(
+                &repo.root.canonical,
+                &["cat-file", "--batch-check=%(objectname)"],
+                input.as_bytes(),
+                token,
+                4096,
+                true,
+            )
+            .await?
+            .success()?;
+        let rows: Vec<_> = found.split(|b| *b == b'\n').collect();
+        ensure!(rows.len() == NAMES.len() + 1, "Unexpected operation state.");
+        Ok(NAMES
+            .into_iter()
+            .zip(rows)
+            .filter_map(|(name, row)| Some((name, Oid::parse(row)?)))
+            .collect())
     }
 }
 
@@ -642,7 +674,7 @@ mod tests {
             let runner = Runner::isolated(f.home()).unwrap();
             let c = Cancellation::default();
             let repo = inspect(&f.root.join("src/http")).unwrap();
-            let (status, op) = runner.status(&repo, &c).await.unwrap();
+            let (status, op, _) = runner.status(&repo, &c).await.unwrap();
             assert_eq!(op, Operation::Idle);
             assert_eq!(status.paths(), 4);
             assert_eq!(status.changes.len(), 5);
@@ -680,7 +712,7 @@ mod tests {
         let odd = std::ffi::OsStr::from_bytes(b":(glob) *\n\xff");
         std::fs::write(f.root.join(odd), "hi").unwrap();
         let repo = inspect(&f.root).unwrap();
-        let (status, _) = Runner::isolated(f.home())
+        let (status, ..) = Runner::isolated(f.home())
             .unwrap()
             .status(&repo, &Cancellation::default())
             .await
@@ -751,7 +783,7 @@ exec /usr/bin/git "$@"
         git.limits.scan = std::time::Duration::from_secs(3);
         let repo = inspect(&f.root).unwrap();
         for _ in 0..2 {
-            let (status, _) = git.status(&repo, &Cancellation::default()).await.unwrap();
+            let (status, ..) = git.status(&repo, &Cancellation::default()).await.unwrap();
             assert!(status.untracked_unknown && !status.clean());
             assert_eq!(status.changes.len(), 4);
             assert!(status.changes.iter().all(|c| c.code != b'?'));

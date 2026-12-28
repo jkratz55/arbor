@@ -178,6 +178,11 @@ impl Transaction<'_> {
                 }
                 self.ready().await?;
                 if let Some(message) = message {
+                    // Git appends a signature directly to the last line.
+                    let mut message = message.clone();
+                    if !message.ends_with('\n') {
+                        message.push('\n');
+                    }
                     self.run(
                         &[
                             "tag",
@@ -191,6 +196,26 @@ impl Transaction<'_> {
                         message.as_bytes(),
                     )
                     .await?;
+                    let signing = self
+                        .git
+                        .run(
+                            self.root(),
+                            &["config", "--type=bool", "--get", "tag.gpgSign"],
+                            &[],
+                            &self.token,
+                            1024,
+                            true,
+                        )
+                        .await?;
+                    if signing.code == Some(0) && signing.bytes.trim_ascii() == b"true" {
+                        let stored = self.read(&["cat-file", "tag", &full]).await?;
+                        ensure!(
+                            stored
+                                .split(|b| *b == b'\n')
+                                .any(|line| line.starts_with(b"-----BEGIN ")),
+                            "Git created the tag without a readable signature. Check the signing settings, then delete the tag and try again."
+                        );
+                    }
                 } else {
                     self.run(&["tag", name, id.full()], &[]).await?;
                 }

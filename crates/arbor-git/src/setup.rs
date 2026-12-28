@@ -679,7 +679,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        let (status, _) = git.status(&created, &cancel).await.unwrap();
+        let (status, ..) = git.status(&created, &cancel).await.unwrap();
         assert_eq!(
             status.head,
             Some(arbor_domain::Head::Unborn(b"trunk".to_vec()))

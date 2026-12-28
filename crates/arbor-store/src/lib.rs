@@ -405,6 +405,7 @@ impl Store for Database {
         request: arbor_app::drafts::Request,
     ) -> Result<arbor_app::drafts::Save> {
         use arbor_app::drafts::{Request, Save};
+        identity::observe(repo);
         // Read the privacy policy, update and acknowledge in one transaction.
         // A second process disabling drafts must not race a late writer.
         let mut conn = self.lock()?;
@@ -444,6 +445,7 @@ impl Store for Database {
     }
     fn trusted(&self, repo: &Checkout) -> Result<bool> {
         self.adopt(repo)?;
+        identity::observe(repo);
         let db = self.lock()?;
         Ok(db
             .query_row(
@@ -458,6 +460,9 @@ impl Store for Database {
             .unwrap_or(false))
     }
     fn library(&self, action: Local) -> Result<Vec<Bookmark>> {
+        if let Local::Remember(repo, _) | Local::Relocate(_, repo, _) = &action {
+            identity::observe(repo);
+        }
         let mut conn = self.lock()?;
         let db = conn.transaction()?;
         // Keep all exclusive checkout leases until after the commit. A missed

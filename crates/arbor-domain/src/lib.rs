@@ -367,13 +367,35 @@ pub struct Features {
     pub large_files: Vec<RepoPath>,
     pub lfs_available: bool,
     pub autocrlf: bool,
-    /// Opaque identity of conversion settings and per-path attributes.
+    /// Opaque identity of conversion settings.
     /// Never copy filter commands or attribute values into approval records.
     pub conversion_rules: [u8; 32],
+    /// The same for the attributes of each changed path that has any.
+    pub attributes: std::collections::BTreeMap<RepoPath, [u8; 32]>,
     /// Changed paths with attributes that can transform a blob on add.
     pub converted: std::collections::BTreeSet<RepoPath>,
 }
 impl Features {
+    /// Paths which only one side lists say nothing about a changed rule.
+    pub fn same_attributes(&self, other: &Self) -> bool {
+        self.attributes
+            .iter()
+            .all(|(path, rule)| other.attributes.get(path).is_none_or(|v| v == rule))
+    }
+    /// Only what a commit of the index depends on.
+    pub fn staged(&self, status: &Status) -> Self {
+        let keep: std::collections::BTreeSet<_> = status
+            .changes
+            .iter()
+            .filter(|c| c.side == Side::Staged)
+            .flat_map(Change::affected_paths)
+            .collect();
+        let mut only = self.clone();
+        only.attributes.retain(|path, _| keep.contains(path));
+        only.converted.retain(|path| keep.contains(path));
+        only.large_files.retain(|path| keep.contains(path));
+        only
+    }
     pub const PATH_ALIAS: &'static str =
         "Two Git paths may name one file. Review case and Unicode spelling in Git.";
     pub const DIRECTORY_CHANGE: &'static str =

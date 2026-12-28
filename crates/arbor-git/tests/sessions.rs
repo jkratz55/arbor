@@ -1366,3 +1366,42 @@ fn a_crashed_write_still_answers_and_frees_the_window() {
     // The repository is not left locked for the next request.
     status(&mut session, &repo);
 }
+
+#[test]
+fn reads_that_touch_git_files_do_not_start_another_refresh() {
+    let f = Fixture::mixed("sha1");
+    f.git(&["config", "core.splitIndex", "true"]);
+    f.git(&["update-index", "--split-index"]);
+    let store = Database::open(&f.home().join("store")).unwrap();
+    let service = Service::new(Runner::isolated(f.home()).unwrap(), store).unwrap();
+    let mut session = service.session(1);
+    session.request(Query::Inspect(f.root.clone()));
+    let (_, answer) = wait(|| session.poll());
+    let Answer::Opening(repo, _, lease, _) = answer.unwrap() else {
+        panic!()
+    };
+    session.watch(repo.clone(), lease);
+    let mut count = |time: Duration| {
+        let start = Instant::now();
+        let mut refreshes = 0;
+        while start.elapsed() < time {
+            if session.changed() {
+                session.request(Query::Status(repo.clone()));
+            }
+            if let Some((slot, answer)) = session.poll() {
+                assert_eq!(slot, Slot::Status);
+                answer.unwrap();
+                refreshes += 1;
+            }
+            sleep(Duration::from_millis(10));
+        }
+        refreshes
+    };
+    count(Duration::from_secs(2));
+    assert_eq!(count(Duration::from_secs(3)), 0);
+    // Real changes still arrive, in the checkout and in Git's own files.
+    f.write("README.md", "edited elsewhere\n");
+    assert!(count(Duration::from_secs(2)) > 0);
+    f.git(&["branch", "made-elsewhere"]);
+    assert!(count(Duration::from_secs(2)) > 0);
+}

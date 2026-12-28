@@ -726,8 +726,11 @@ impl Runner {
                 self.version(&cancel).await?;
                 Ok(Answer::Inspected(Arc::new(repo)))
             }
-            Query::Rescan(repo) => {
+            Query::Rescan(repo, refresh) => {
                 self.untracked.forget(&repo);
+                if refresh {
+                    self.refresh_index(&repo, &cancel).await?;
+                }
                 Ok(Answer::Status(Arc::new(
                     self.snapshot(repo, &cancel).await?,
                 )))
@@ -745,7 +748,15 @@ impl Runner {
                     let data = self
                         .read(
                             &repo.root.canonical,
-                            &["reflog", "show", "--format=%H%x00%gs", "-n", "100", "HEAD"],
+                            &[
+                                "reflog",
+                                "show",
+                                "--format=%H%x00%gs",
+                                "-n",
+                                "100",
+                                "HEAD",
+                                "--",
+                            ],
                             &cancel,
                         )
                         .await;
@@ -827,13 +838,35 @@ impl Runner {
     }
 }
 impl Runner {
+    /// After a copy, a restored backup or a mass touch, Git compares every
+    /// file by content on each read until someone saves the new times. This is
+    /// what git status does by itself. Best effort: another Git may be running.
+    async fn refresh_index(&self, repo: &Checkout, cancel: &Cancellation) -> Result<()> {
+        verify(repo)?;
+        let dir = &repo.git_dir.canonical;
+        if !repo.bare && dir.join("index").is_file() && !entry_present(&dir.join("index.lock"))? {
+            let _ = self
+                .run(
+                    &repo.root.canonical,
+                    &["update-index", "-q", "--refresh", "--unmerged"],
+                    &[],
+                    cancel,
+                    runner::MIB,
+                    false,
+                )
+                .await;
+        }
+        ensure!(!cancel.canceled(), "Canceled");
+        Ok(())
+    }
+
     async fn collect_snapshot(
         &self,
         repo: Arc<Checkout>,
         cancel: &Cancellation,
-    ) -> Result<(Snapshot, blake3::Hash)> {
+    ) -> Result<(Snapshot, blake3::Hash, status::Heads)> {
         verify(&repo)?;
-        let (status, operation) = self.status(&repo, cancel).await?;
+        let (status, operation, heads) = self.status(&repo, cancel).await?;
         let rules = observation::nested(&repo, &status, cancel)?;
         let stored = self.stored_objects();
         // The runner limits background children and reserves foreground
@@ -924,6 +957,37 @@ impl Runner {
                     .update_reader(fs::File::open(file)?)?;
             }
         }
+        for (name, id) in &heads {
+            hash.update(name.as_bytes()).update(id.full().as_bytes());
+            if matches!(
+                (operation, *name),
+                (arbor_domain::Operation::Rebase, "REBASE_HEAD")
+                    | (arbor_domain::Operation::CherryPick, "CHERRY_PICK_HEAD")
+                    | (arbor_domain::Operation::Revert, "REVERT_HEAD")
+            ) {
+                sequence_commit = Some(id.clone());
+            }
+        }
+        // Merging an annotated tag records the tag itself. The merge commit
+        // names the commit behind it.
+        if let Some(id) = &merge_parent {
+            let commit = stored
+                .read(
+                    &repo.root.canonical,
+                    &[
+                        "rev-parse",
+                        "--verify",
+                        "--end-of-options",
+                        &format!("{}^{{commit}}", id.full()),
+                    ],
+                    cancel,
+                )
+                .await;
+            ensure!(!cancel.canceled(), "Canceled");
+            merge_parent = commit
+                .ok()
+                .and_then(|id| arbor_domain::Oid::parse(id.trim_ascii()));
+        }
         let rebase_stop = if operation == arbor_domain::Operation::Rebase {
             Some(status::rebase_stop(&repo, sequence_commit.as_ref())?)
         } else {
@@ -951,6 +1015,7 @@ impl Runner {
                 index,
             },
             rules,
+            heads,
         ))
     }
 }

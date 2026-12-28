@@ -12,27 +12,51 @@ const CURRENT: u8 = 2;
 
 /// Volumes seen by this process. A drive can be ejected while its window stays
 /// open, and a draft typed then must reach the row it was loaded from.
-static SEEN: LazyLock<Mutex<HashMap<FileIdentity, [u8; 16]>>> = LazyLock::new(Mutex::default);
+static SEEN: LazyLock<Mutex<HashMap<FileIdentity, Seen>>> = LazyLock::new(Mutex::default);
+#[derive(Clone, Copy)]
+struct Seen {
+    volume: Option<[u8; 16]>,
+    at: std::time::Instant,
+}
+/// Long enough to finish one storage call after its folders were checked.
+const FRESH: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Check the folders before taking the database lock. A drive that stopped
+/// responding then holds up its own window only.
+pub(super) fn observe(repo: &Checkout) {
+    for folder in [&repo.root, &repo.git_dir, &repo.common] {
+        volume(folder);
+    }
+}
 
 /// Read the volume behind the path only while it is still the same folder.
 /// Otherwise use what this folder reported earlier. A folder never seen here
 /// keeps its device number, which cannot match a stored volume.
 fn volume(folder: &FileIdentity) -> [u8; 16] {
-    let mut seen = SEEN.lock().unwrap_or_else(|poison| poison.into_inner());
-    let same = folder
-        .canonical
-        .symlink_metadata()
-        .is_ok_and(|m| (m.dev(), m.ino()) == (folder.device, folder.inode));
-    if same && let Some(id) = arbor_volume::uuid(&folder.canonical) {
-        seen.insert(folder.clone(), id);
-        return id;
-    }
-    if let Some(id) = seen.get(folder) {
-        return *id;
-    }
-    let mut id = *b"device\0\0\0\0\0\0\0\0\0\0";
-    id[8..].copy_from_slice(&folder.device.to_le_bytes());
-    id
+    let seen = || SEEN.lock().unwrap_or_else(|poison| poison.into_inner());
+    let known = seen().get(folder).copied();
+    let volume = if let Some(known) = known
+        && known.at.elapsed() < FRESH
+    {
+        known.volume
+    } else {
+        let same = folder
+            .canonical
+            .symlink_metadata()
+            .is_ok_and(|m| (m.dev(), m.ino()) == (folder.device, folder.inode));
+        let fresh = same
+            .then(|| arbor_volume::uuid(&folder.canonical))
+            .flatten()
+            .or(known.and_then(|known| known.volume));
+        let at = std::time::Instant::now();
+        seen().insert(folder.clone(), Seen { volume: fresh, at });
+        fresh
+    };
+    volume.unwrap_or_else(|| {
+        let mut id = *b"device\0\0\0\0\0\0\0\0\0\0";
+        id[8..].copy_from_slice(&folder.device.to_le_bytes());
+        id
+    })
 }
 
 /// Encode all three physical directories, not just the visible path. A relocated
@@ -120,6 +144,7 @@ impl Database {
     /// The path and directory numbers must match. Trust also needs the same
     /// device, since another volume can be mounted at the same path.
     pub(super) fn adopt(&self, repo: &Checkout) -> Result<()> {
+        identity::observe(repo);
         let mut conn = self.lock()?;
         if Older::find(&conn, repo)?.is_empty() {
             return Ok(());

@@ -74,7 +74,11 @@ impl Window {
             TREES => self.session.request(Query::Trees(s.repo.clone())),
             STASHES => self.session.request(Query::Stashes(s.repo.clone())),
             SAVE_STASH => {
-                if let Some(issue) = s.features.stash_save_limit() {
+                let unknown = s
+                    .status
+                    .untracked_unknown
+                    .then_some(arbor_domain::Status::UNTRACKED_UNKNOWN);
+                if let Some(issue) = unknown.or_else(|| s.features.stash_save_limit()) {
                     self.status.setStringValue(&ns(issue));
                     return;
                 }
@@ -568,7 +572,15 @@ fn comparison(stash: &Stash, other: bool) -> Comparison {
 impl Panel {
     pub fn inventory_selection(&mut self, s: &Snapshot) {
         let i = self.selected as usize;
-        let ready = s.operation == arbor_domain::Operation::Idle && !s.repo.bare && !self.stale;
+        // Every action here changes files, or could remove some unseen.
+        let unknown = s
+            .status
+            .untracked_unknown
+            .then_some(arbor_domain::Status::UNTRACKED_UNKNOWN);
+        let ready = s.operation == arbor_domain::Operation::Idle
+            && !s.repo.bare
+            && !self.stale
+            && unknown.is_none();
         self.detail.setString(ns_string!(""));
         for button in &self.controls {
             button.setEnabled(false)
@@ -617,12 +629,12 @@ impl Panel {
                 self.controls[0].setEnabled(!current && !tree.prunable);
                 self.controls[2].setEnabled(ready && !tree.primary && !tree.prunable);
                 self.controls[2].setTitle(&ns(if tree.locked { "Unlock…" } else { "Lock…" }));
-                self.footer.setStringValue(ns_string!(
-                    "Open each linked checkout separately to review trust. Counts are snapshots."
-                ));
+                self.footer.setStringValue(&ns(unknown.unwrap_or(
+                    "Open each linked checkout separately to review trust. Counts are snapshots.",
+                )));
             }
             Mode::Stashes(items, other) => {
-                let issue = s.features.stash_save_limit();
+                let issue = unknown.or_else(|| s.features.stash_save_limit());
                 self.controls[4]
                     .setEnabled(ready && !s.status.changes.is_empty() && issue.is_none());
                 self.controls[4].setToolTip(issue.map(ns).as_deref());
@@ -727,7 +739,7 @@ impl Panel {
                 let clean=s.status.clean()&&s.operation==arbor_domain::Operation::Idle;
                 self.controls[3].setEnabled(self.controls[2].isEnabled()&&!self.stale&&!open&&clean&&issue.is_none()&&!tree.locked&&self.controls[0].isEnabled()&&matches!(s.status.head,Some(arbor_domain::Head::Attached(..))));
                 let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-                format!("{} changed paths    ·    {staged} staged    ·    {conflicts} conflicts\nOperation    {:?}\nObserved     {}",s.status.paths(),s.operation,timestamp(now as i64))
+                format!("{}{} changed paths    ·    {staged} staged    ·    {conflicts} conflicts\nOperation    {:?}\nObserved     {}",if s.status.untracked_unknown {"At least "} else {""},s.status.paths(),s.operation,timestamp(now as i64))
             }
         };
         let note = if let Some(reason) = &tree.lock_reason {

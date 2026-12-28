@@ -114,6 +114,8 @@ impl Observation {
         ] {
             files.push(stamp(&dir.join(name))?);
         }
+        // A linked worktree has its own table for HEAD and paused operations.
+        files.push(stamp(&dir.join("reftable/tables.list"))?);
         for name in ["config", "packed-refs", "shallow", "reftable/tables.list"] {
             files.push(stamp(&common.join(name))?);
         }
@@ -173,11 +175,11 @@ impl Runner {
             let after = Observation::capture(&repo, &config)?;
             after.unlocked()?;
             if before == after {
-                let (snapshot, rules) = collected?;
+                let (snapshot, rules, heads) = collected?;
                 if rules == nested(&repo, &snapshot.status, cancel)?
                     && coherent(&snapshot)
                     && (repo.bare
-                        || status::operation(&repo, &snapshot.status) == snapshot.operation)
+                        || status::operation(&repo, &snapshot.status, &heads) == snapshot.operation)
                 {
                     return Ok(snapshot);
                 }

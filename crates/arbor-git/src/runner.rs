@@ -188,6 +188,7 @@ pub struct Runner {
     /// Checkouts whose untracked files could not be listed in time.
     pub(crate) untracked: Arc<crate::status::Skipped>,
     slots: Arc<Semaphore>,
+    writers: Arc<Semaphore>,
     background: Arc<Semaphore>,
     leases: Vec<Arc<Lease>>,
     pub(crate) isolated: bool,
@@ -449,6 +450,7 @@ impl Runner {
             },
             untracked: Arc::default(),
             slots: Arc::new(Semaphore::new(4)),
+            writers: Arc::new(Semaphore::new(8)),
             background: Arc::new(Semaphore::new(3)),
             leases: Vec::new(),
             isolated: false,
@@ -760,9 +762,16 @@ impl Runner {
         } else {
             None
         };
+        // A fetch or a hook can run for minutes. Never let those hold back
+        // status and diffs in other windows.
+        let slots = if read_only {
+            &self.slots
+        } else {
+            &self.writers
+        };
         let _slot = tokio::select! { biased;
             _=token.wait()=>bail!("Canceled"),
-            permit=self.slots.acquire()=>permit?,
+            permit=slots.acquire()=>permit?,
         };
         let mut cmd = Command::new(&self.executable);
         match root {
@@ -1100,7 +1109,9 @@ impl Runner {
             {
                 return Err(error);
             }
-            ensure!(!truncated, Limit);
+            // A large commit or merge lists every file. The rest of that list
+            // is not needed, and the repository has already changed.
+            ensure!(!truncated || (!read_only && status.success()), Limit);
             return Ok(Output {
                 bytes,
                 diagnostics,
@@ -1155,6 +1166,22 @@ mod tests {
     fn fake(f: &Fixture, script: &str) -> Runner {
         Runner::new(f.git_script(script), f.home().to_owned()).unwrap()
     }
+    #[tokio::test]
+    async fn slow_writes_leave_room_for_reads() {
+        let f = Fixture::new("sha1");
+        let r = fake(&f, "case \" $* \" in *\" commit \"*) sleep 3 ;; esac");
+        let token = Cancellation::default();
+        let write = || r.run(&f.root, &["commit"], &[], &token, MIB, false);
+        let read = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let start = std::time::Instant::now();
+            r.read(&f.root, &["rev-parse"], &token).await.unwrap();
+            start.elapsed()
+        };
+        let (.., waited) = tokio::join!(write(), write(), write(), write(), read);
+        assert!(waited < Duration::from_secs(2), "{waited:?}");
+    }
+
     #[tokio::test]
     async fn an_early_exit_keeps_gits_own_reason() {
         let f = Fixture::new("sha1");

@@ -128,6 +128,7 @@ impl Journal for Database {
         repo: &Checkout,
         mut refs: arbor_app::operations::RecoveryRefs,
     ) -> Result<RecoveryAudit> {
+        identity::observe(repo);
         let shared = shared_key(repo);
         let _lease = self.lease(&shared)?;
         let mut db = self.lock()?;
@@ -246,6 +247,7 @@ impl Journal for Database {
     }
 
     fn recorded_ref(&self, repo: &Checkout, name: &str) -> Result<bool> {
+        identity::observe(repo);
         Ok(self.lock()?.query_row(
             "SELECT EXISTS(SELECT 1 FROM recovery r JOIN operations o ON r.operation=o.id
              WHERE o.shared=? AND r.kind='ref' AND r.locator=?)",
@@ -280,6 +282,7 @@ impl Journal for Database {
         check: &PublicationCheck,
         tip: Option<Oid>,
     ) -> Result<RemoteObservation> {
+        identity::observe(repo);
         let _lease = self.lease(&shared_key(repo))?;
         let mut db = self.lock()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -303,6 +306,7 @@ impl Journal for Database {
         })
     }
     fn publication_candidates(&self, repo: &Checkout) -> Result<Vec<(Oid, i64)>> {
+        identity::observe(repo);
         let db = self.lock()?;
         let mut q=db.prepare("SELECT coalesce(proposed_tip,before_id) AS tip,max(created) FROM operations WHERE shared=? AND action IN ('Publish','Push','Replace remote tip','Publish tag') AND phase NOT IN ('Canceled','Failed') AND coalesce(proposed_tip,before_id) IS NOT NULL GROUP BY tip")?;
         q.query_map([shared_key(repo).as_bytes()], |r| {
@@ -317,6 +321,7 @@ impl Journal for Database {
         .collect()
     }
     fn archives(&self, repo: &Checkout) -> Result<Vec<Archive>> {
+        identity::observe(repo);
         let db = self.lock()?;
         let mut stmt=db.prepare("SELECT r.id,operation,action,locator,datetime(expires,'unixepoch','localtime'),expires<=unixepoch(),kind,checksum,path,mode,restore_check FROM recovery r JOIN operations o ON r.operation=o.id WHERE checkout=? ORDER BY r.id DESC")?;
         let mut rows = stmt.query([fingerprint(repo)])?;
@@ -384,6 +389,7 @@ impl Journal for Database {
         Ok(flag.is_none_or(|f| f == [1]))
     }
     fn remove_copy(&self, repo: &Checkout, archive: &Archive) -> Result<()> {
+        identity::observe(repo);
         let mut db = self.lock()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if let Some(oid) = &archive.oid {
@@ -414,6 +420,7 @@ impl Journal for Database {
         let repo = &plan.expected.repo;
         let shared = shared_key(repo);
         let lock = self.lease(&shared)?;
+        identity::observe(repo);
         let mut db = self.lock()?;
         let tx = db.transaction()?;
         // Owning the common-dir lease proves no Arbor command is still running.
@@ -494,6 +501,7 @@ impl Journal for Database {
         Ok(())
     }
     fn protect(&self, repo: &Checkout, backup: Backup<'_>) -> Result<ProtectedFile> {
+        identity::observe(repo);
         use rustix::fs::{Mode, OFlags, openat};
         self.backup_location(repo)?;
         ensure!(
@@ -571,6 +579,7 @@ impl Journal for Database {
         if !files.is_empty() {
             self.backup_location(repo)?;
         }
+        identity::observe(repo);
         let mut db = self.lock()?;
         let tx = db.transaction()?;
         ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM operations WHERE id=? AND checkout=? AND finished IS NULL)",
@@ -614,6 +623,7 @@ impl Journal for Database {
     fn timeline(&self, repo: &Checkout, siblings: bool) -> Result<Vec<Entry>> {
         let shared = shared_key(repo);
         let lease = self.lease(&shared).ok();
+        identity::observe(repo);
         let db = self.lock()?;
         if lease.is_some() {
             db.execute("UPDATE operations SET phase='Interrupted',finished=unixepoch() WHERE shared=?1 AND finished IS NULL",[shared.as_bytes()])?;
