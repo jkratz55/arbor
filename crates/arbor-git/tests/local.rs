@@ -7249,7 +7249,11 @@ async fn push_stop_uses_observed_tip_before_sending_and_rejects_other_git_failur
         let peer =
             t.f.git(&["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "peer"]);
         let id = arbor_domain::Oid::parse(peer.trim_ascii()).unwrap();
-        t.f.git(&["push", url, &format!("{}:refs/heads/shared", id.full())]);
+        // Newer Git also moves origin/shared when this checkout pushes to the URL
+        // of origin. Let the server fetch the commit, as if someone else sent it.
+        let from = t.f.root.to_str().unwrap();
+        let shared = format!("{}:refs/heads/shared", id.full());
+        t.f.git(&["--git-dir", url, "fetch", from, &shared]);
         let err = t.execute(Action::Transfer(plan)).await.unwrap_err();
         let stop = err.downcast_ref::<PushStop>().unwrap();
         assert_eq!(stop.reason, PushReason::RemoteChanged(Some(id.clone())));
