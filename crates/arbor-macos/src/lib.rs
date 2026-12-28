@@ -1120,6 +1120,7 @@ struct Window {
     stale_banner: Option<Retained<NSView>>,
     /// Controls disabled below the banner, with their button color.
     frozen: Vec<(Retained<NSControl>, Option<Retained<NSColor>>)>,
+    frozen_status: Option<Retained<NSString>>,
     restoring: Option<PathBuf>,
     opening_bookmark: Option<PathBuf>,
     relocating: Option<PathBuf>,
@@ -1188,6 +1189,7 @@ impl Window {
             speech: Default::default(),
             stale_banner: None,
             frozen: Vec::new(),
+            frozen_status: None,
             restoring: None,
             opening_bookmark: None,
             relocating: None,
@@ -1469,7 +1471,7 @@ impl Window {
             match tag {
                 REFRESH => {
                     self.begin_navigation();
-                    self.refresh()
+                    self.rescan()
                 }
                 LIBRARY => {
                     self.request_library();
@@ -1584,7 +1586,7 @@ impl Window {
                 self.session.request(action);
             }
             PREFERENCES => self.open_preferences(false),
-            REFRESH => self.refresh(),
+            REFRESH => self.rescan(),
             LIBRARY => {
                 self.request_library();
             }
@@ -1733,6 +1735,13 @@ impl Window {
         if let Some(repo) = &self.checkout {
             self.status.setStringValue(ns_string!("Refreshing…"));
             self.session.request(Query::Status(repo.clone()));
+        }
+    }
+    /// Only for the Refresh command itself.
+    fn rescan(&mut self) {
+        if let Some(repo) = &self.checkout {
+            self.status.setStringValue(ns_string!("Refreshing…"));
+            self.session.request(Query::Rescan(repo.clone()));
         }
     }
     fn handle(&mut self, answer: Answer) {

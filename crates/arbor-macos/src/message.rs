@@ -221,11 +221,11 @@ impl Window {
             && confirm_text(
                 "Complete merge",
                 if detached {
-                    "Git will commit the staged result with the following prepared message, subject to cleanup and hooks. HEAD is detached, so create a branch afterward to keep the merge."
+                    "Git will commit the staged result with this message, subject to hooks. HEAD is detached, so create a branch afterward to keep the merge."
                 } else {
-                    "Git will commit the staged result with the following prepared message, subject to cleanup and hooks."
+                    "Git will commit the staged result with this message, subject to hooks."
                 },
-                text,
+                &arbor_app::message::prepared_text(text),
                 "Continue",
             )
         {

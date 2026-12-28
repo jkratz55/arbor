@@ -49,8 +49,17 @@ pub struct Anchor {
     right: bool,
     focused: bool,
     viewport_y: Option<f64>,
-    /// Marked lines, only while a refresh redraws the same diff.
-    pub(super) marks: Option<Vec<usize>>,
+    kept: Option<Kept>,
+}
+
+/// What a refresh puts back when it redraws the same bytes the same way. The
+/// caret counts as one selected line, so it must never move by itself.
+#[derive(Clone, PartialEq)]
+struct Kept {
+    marks: Option<Vec<usize>>,
+    /// UTF-16 selections of the first and second pane.
+    selections: [Vec<Range<usize>>; 2],
+    lengths: [usize; 2],
 }
 
 /// Document-space top of the given record in a TextKit 1 diff.
@@ -139,7 +148,9 @@ impl Document {
                     if side == 0 {
                         out.push_str("    ");
                     }
-                    out.push_str(line.trim_end_matches('\n'));
+                    out.extend(arbor_domain::visible::characters(
+                        line.trim_end_matches('\n'),
+                    ));
                     if folded {
                         out.push_str("   ·   Collapsed");
                     }
@@ -270,7 +281,7 @@ impl Document {
                 if folds.is_some() {
                     output.push_str("    ")
                 }
-                output.push_str(line);
+                output.extend(arbor_domain::visible::characters(line));
                 if folded {
                     output.push_str("   ·   Collapsed");
                 }
@@ -740,8 +751,51 @@ impl Window {
                 record: *record,
                 right,
                 focused: focused && restore_focus,
-                marks: None,
+                kept: None,
             })
+    }
+
+    /// The reading position and selections, for the same view after a refresh.
+    pub(super) fn refresh_anchor(&self) -> Option<Anchor> {
+        let mut anchor = self.diff_position(false)?;
+        let panes = [self.detail.as_deref(), self.work.other.as_deref()];
+        let mut kept = Kept {
+            marks: panes[0].and_then(gutter::selected),
+            selections: [Vec::new(), Vec::new()],
+            lengths: [0; 2],
+        };
+        for (i, pane) in panes.into_iter().enumerate() {
+            if let Some(view) = pane {
+                kept.selections[i] = gutter::ranges(view).collect();
+                kept.lengths[i] = view.string().length();
+            }
+        }
+        anchor.kept = Some(kept);
+        Some(anchor)
+    }
+
+    fn restore_kept(&self, kept: &Kept) {
+        let panes = [self.detail.as_deref(), self.work.other.as_deref()];
+        for (i, pane) in panes.into_iter().enumerate() {
+            let Some(view) = pane.filter(|v| v.string().length() == kept.lengths[i]) else {
+                continue;
+            };
+            let ranges = kept.selections[i]
+                .iter()
+                .map(|r| {
+                    let range = NSRange::new(r.start, r.len());
+                    // SAFETY: only wraps a plain range that this same text of
+                    // unchanged length reported earlier.
+                    unsafe { objc2_foundation::NSValue::valueWithRange(range) }
+                })
+                .collect::<Vec<_>>();
+            if !ranges.is_empty() {
+                view.setSelectedRanges(&objc2_foundation::NSArray::from_retained_slice(&ranges));
+            }
+        }
+        if let (Some(marks), Some(view)) = (&kept.marks, panes[0]) {
+            gutter::restore(view, marks);
+        }
     }
 
     pub fn restore_anchor(&mut self, patch: &Patch) -> bool {
@@ -754,8 +808,8 @@ impl Window {
         {
             return false;
         }
-        if let (Some(marks), Some(editor)) = (&anchor.marks, &self.detail) {
-            gutter::restore(editor, marks);
+        if let Some(kept) = &anchor.kept {
+            self.restore_kept(kept);
         }
         let doc = &self.work.document;
         for right in [anchor.right, !anchor.right] {
@@ -771,7 +825,9 @@ impl Window {
                     self.window.makeFirstResponder(Some(editor));
                 }
                 let cursor = NSRange::new(range.start, 0);
-                editor.setSelectedRange(cursor);
+                if anchor.kept.is_none() {
+                    editor.setSelectedRange(cursor);
+                }
                 editor.scrollRangeToVisible(cursor);
                 // Materialize the target before measuring it. Row heights and
                 // the number of displayed rows differ across presentations.

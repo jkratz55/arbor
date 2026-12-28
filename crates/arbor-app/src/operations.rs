@@ -748,13 +748,28 @@ pub struct StaleTracking {
     pub remote: String,
     pub branch: String,
     pub tip: Oid,
-    pub stopped_fetch: bool,
+    pub problem: TrackingProblem,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrackingProblem {
+    /// Git refused to create another tracking branch beside this one.
+    StoppedFetch,
+    /// The name to publish is already tracked.
+    SameName,
+    /// The name to publish is a folder of this branch, or the reverse.
+    Overlaps(String),
 }
 impl std::fmt::Display for StaleTracking {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let name = arbor_domain::display_bytes(self.branch.as_bytes());
         let remote = &self.remote;
-        if self.stopped_fetch {
+        if let TrackingProblem::Overlaps(target) = &self.problem {
+            let target = arbor_domain::display_bytes(target.as_bytes());
+            write!(
+                f,
+                "Nothing was published. Git cannot track {remote}/{target} beside {remote}/{name}. If {name} still exists on the server, choose another name. If it was deleted there, delete the tracking branch and publish again."
+            )
+        } else if self.problem == TrackingProblem::StoppedFetch {
             write!(
                 f,
                 "Nothing was fetched. The local tracking branch {remote}/{name} blocks a new branch on {remote}. If {name} no longer exists there, delete the tracking branch and fetch again."

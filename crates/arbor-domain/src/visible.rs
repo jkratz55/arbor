@@ -5,13 +5,43 @@ const REORDER: char = '⇄';
 const INVISIBLE: char = '◌';
 const TAG: char = '🏷';
 
-/// Joiners and tags are ordinary inside emoji and many scripts. Next to ASCII
-/// they only make two different identifiers look the same.
+/// Joiners are ordinary inside emoji and many scripts. Next to ASCII they only
+/// make two different identifiers look the same.
 fn expected_joiner(before: Option<char>, after: Option<char>) -> bool {
     before.is_some_and(|c| !c.is_ascii()) && after.is_none_or(|c| !c.is_ascii())
 }
 
-fn mark(c: char, before: Option<char>, after: Option<char>) -> Option<char> {
+fn ideograph(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{323af}')
+}
+
+fn hangul_part(c: char) -> bool {
+    matches!(c, '\u{1100}'..='\u{11ff}' | '\u{a960}'..='\u{a97f}' | '\u{d7b0}'..='\u{d7ff}')
+}
+
+fn selector(c: char) -> bool {
+    matches!(c, '\u{180b}'..='\u{180d}' | '\u{180f}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
+/// A selector changes the one visible character before it. Anywhere else, or
+/// several in a row, it is invisible and can carry a message.
+fn expected_selector(c: char, before: Option<char>, after: Option<char>) -> bool {
+    let Some(base) = before.filter(|b| !selector(*b)) else {
+        return false;
+    };
+    match c {
+        '\u{180b}'..='\u{180d}' | '\u{180f}' => matches!(base, '\u{1800}'..='\u{18af}'),
+        '\u{e0100}'..='\u{e01ef}' => ideograph(base),
+        // A keycap such as 1️⃣ is the only use after ASCII.
+        _ if base.is_ascii() => {
+            c == '\u{fe0f}' && matches!(base, '0'..='9' | '#' | '*') && after == Some('\u{20e3}')
+        }
+        _ => !base.is_control() && !base.is_whitespace(),
+    }
+}
+
+/// `flag` is set inside a tag sequence that began with a black flag emoji.
+fn mark(c: char, before: Option<char>, after: Option<char>, flag: bool) -> Option<char> {
     match c {
         '\t' | '\n' => None,
         // The first half of a CRLF line ending, or the end of a split line.
@@ -22,26 +52,48 @@ fn mark(c: char, before: Option<char>, after: Option<char>) -> Option<char> {
             Some(REORDER)
         }
         '\u{200c}' | '\u{200d}' if expected_joiner(before, after) => None,
+        // Part of a decomposed Hangul syllable, but blank on its own.
+        '\u{115f}' | '\u{1160}'
+            if before.is_some_and(hangul_part) || after.is_some_and(hangul_part) =>
+        {
+            None
+        }
+        '\u{34f}' if before.is_some_and(|b| !b.is_ascii()) => None,
+        c if selector(c) && expected_selector(c, before, after) => None,
         '\u{80}'..='\u{9f}'
         | '\u{ad}'
-        | '\u{180e}'
+        | '\u{34f}'
+        | '\u{115f}'
+        | '\u{1160}'
+        | '\u{17b4}'
+        | '\u{17b5}'
+        | '\u{180b}'..='\u{180f}'
         | '\u{200b}'..='\u{200d}'
         | '\u{2028}'
         | '\u{2029}'
-        | '\u{2060}'..='\u{2064}'
-        | '\u{feff}' => Some(INVISIBLE),
-        '\u{e0000}'..='\u{e007f}' if expected_joiner(before, after) => None,
-        '\u{e0000}'..='\u{e007f}' => Some(TAG),
+        | '\u{2060}'..='\u{2065}'
+        | '\u{206a}'..='\u{206f}'
+        | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}'
+        | '\u{feff}'
+        | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffb}' => Some(INVISIBLE),
+        '\u{e0000}'..='\u{e007f}' if flag => None,
+        '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}' => {
+            Some(TAG)
+        }
         _ => None,
     }
 }
 
 fn marked(text: &str) -> impl Iterator<Item = (char, Option<char>)> {
     let mut before = None;
+    let mut flag = false;
     let mut chars = text.chars().peekable();
     std::iter::from_fn(move || {
         let c = chars.next()?;
-        let mark = mark(c, before, chars.peek().copied());
+        flag = c == '\u{1f3f4}' || flag && matches!(c, '\u{e0020}'..='\u{e007f}');
+        let mark = mark(c, before, chars.peek().copied(), flag);
         before = Some(c);
         Some((c, mark))
     })
@@ -73,6 +125,13 @@ mod tests {
             ("a\u{200b}b\u{200d}c\u{2028}d\u{ad}", "a◌b◌c◌d◌"),
             ("x\u{e0041}", "x🏷"),
             ("\u{feff}using", "◌using"),
+            ("const \u{3164} = \u{ffa0}", "const ◌ = ◌"),
+            ("ok\u{e0100}\u{e0101}", "ok🏷🏷"),
+            ("// ok ✨\u{e0041}\u{e0042}", "// ok ✨🏷🏷"),
+            ("🏴\u{e0067}x\u{e0067}", "🏴\u{e0067}x🏷"),
+            ("a\u{206a}b\u{fe0f}", "a◌b◌"),
+            ("字\u{e0100}\u{e0101}", "字\u{e0100}🏷"),
+            ("☺\u{fe0f}\u{fe0f}", "☺\u{fe0f}◌"),
         ] {
             let result = characters(text).collect::<String>();
             assert_eq!(result, shown);
@@ -92,6 +151,9 @@ mod tests {
             "می‌خواهم",
             "🏴󠁧󠁢󠁥󠁮󠁧󠁿",
             "caf\u{e9} 文字",
+            "1️⃣ ☺️ ❤️‍🔥 葛󠄀",
+            "\u{1112}\u{1161}\u{11ab} \u{115f}\u{1161}",
+            "ᠠ᠋",
         ] {
             assert_eq!(characters(text).collect::<String>(), text);
             assert!(!has_hidden(text), "{text:?}");

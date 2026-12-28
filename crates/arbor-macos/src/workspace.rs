@@ -23,6 +23,8 @@ pub struct Workspace {
     pub(super) leave: Option<drafts::Leave>,
     pub committed: Option<Oid>,
     pub focus_edits: bool,
+    #[cfg(debug_assertions)]
+    pub probed_refresh: bool,
     /// A stale Review must never fall through to direct submission.
     pub review_required: bool,
     pub completed_replay: Option<arbor_app::replay::Replay>,
@@ -147,6 +149,7 @@ impl Window {
         self.work.clear_patch();
         self.selected = -1;
         self.frozen.clear();
+        self.frozen_status = None;
         let v = self.canvas();
         fill(&v, &NSColor::windowBackgroundColor());
         let size = v.bounds().size;
@@ -819,7 +822,12 @@ impl Window {
             } else if self.session.watch_failed() {
                 "Watcher unavailable · Checking every 10 s".into()
             } else if s.operation != arbor_domain::Operation::Idle {
-                format!("{:?} in progress", s.operation)
+                let note = if s.status.untracked_unknown {
+                    " · Untracked files not listed"
+                } else {
+                    ""
+                };
+                format!("{:?} in progress{note}", s.operation)
             } else if self.work.compose.moved().is_some() {
                 "Branch moved · Review earlier draft before committing".into()
             } else if s.status.untracked_unknown {
@@ -978,6 +986,8 @@ impl Window {
                 "No paths match"
             } else if hidden.is_some() {
                 "Git may hide local edits"
+            } else if s.status.untracked_unknown {
+                "Untracked files not listed"
             } else {
                 "Working tree clean"
             };
@@ -987,7 +997,17 @@ impl Window {
                 .as_ref()
                 .unwrap()
                 .setStringValue(ns_string!(""));
-            let note = hidden.map_or_else(String::new, |path| format!(
+            let empty = || {
+                if q.is_empty() && s.status.untracked_unknown {
+                    format!(
+                        "No tracked changes found.\n\n{}",
+                        arbor_domain::Status::UNTRACKED_UNKNOWN
+                    )
+                } else {
+                    String::new()
+                }
+            };
+            let note = hidden.map_or_else(empty, |path| format!(
                 "Git marks this path as assume-unchanged\n\n{}\n\nStatus can omit edits to flagged files. Saving a stash could erase those edits, so Arbor has disabled Save Stash.\n\nTo check all flagged files, run git ls-files -v in the repository. Look for lowercase letters at the start of each line.\n\nBack up your local files before clearing the flags in Git. Refresh Changes to review the edits.",
                 path.display()
             ));

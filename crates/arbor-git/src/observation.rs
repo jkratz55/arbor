@@ -54,7 +54,7 @@ pub(super) struct Observation {
     files: Vec<Option<Stamp>>,
 }
 impl Observation {
-    fn rule_files(repo: &Checkout) -> Result<[Option<Stamp>; 4]> {
+    pub(super) fn rule_files(repo: &Checkout) -> Result<[Option<Stamp>; 4]> {
         let root = &repo.root.canonical;
         let common = &repo.common.canonical;
         Ok([

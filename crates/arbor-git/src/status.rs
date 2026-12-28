@@ -366,19 +366,32 @@ pub(super) fn operation(repo: &Checkout, status: &Status) -> Operation {
 /// Remember a checkout whose untracked walk was too large. Each write reads
 /// several snapshots, and none should repeat a scan that just ran out.
 #[derive(Default)]
-pub(crate) struct Skipped(
-    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::time::Instant>>,
-);
+pub(crate) struct Skipped(std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, GivenUp>>);
+struct GivenUp {
+    when: std::time::Instant,
+    /// A new ignore rule may be exactly what makes the next scan finish.
+    rules: Option<[Option<crate::observation::Stamp>; 4]>,
+}
 impl Skipped {
     const RETRY: std::time::Duration = std::time::Duration::from_secs(600);
     fn remember(&self, repo: &Checkout) {
+        let given_up = GivenUp {
+            when: std::time::Instant::now(),
+            rules: crate::observation::Observation::rule_files(repo).ok(),
+        };
         let mut paths = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        paths.insert(repo.git_dir.canonical.clone(), std::time::Instant::now());
+        paths.insert(repo.git_dir.canonical.clone(), given_up);
+    }
+    pub(super) fn forget(&self, repo: &Checkout) {
+        let mut paths = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        paths.remove(&repo.git_dir.canonical);
     }
     fn contains(&self, repo: &Checkout) -> bool {
         let mut paths = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        paths.retain(|_, when| when.elapsed() < Self::RETRY);
-        paths.contains_key(&repo.git_dir.canonical)
+        paths.retain(|_, scan| scan.when.elapsed() < Self::RETRY);
+        paths.get(&repo.git_dir.canonical).is_some_and(|scan| {
+            scan.rules == crate::observation::Observation::rule_files(repo).ok()
+        })
     }
 }
 
@@ -728,7 +741,7 @@ export GIT_CONFIG_NOSYSTEM=1
 case " $* " in
     *" --untracked-files=all "*)
         echo walk >> "$HOME/walks"
-        exec sleep 20 ;;
+        [ -f "$HOME/fast" ] || exec sleep 20 ;;
 esac
 exec /usr/bin/git "$@"
 "#,
@@ -743,7 +756,17 @@ exec /usr/bin/git "$@"
             assert_eq!(status.changes.len(), 4);
             assert!(status.changes.iter().all(|c| c.code != b'?'));
         }
-        assert_eq!(std::fs::read(f.home().join("walks")).unwrap(), b"walk\n");
+        let walks = || std::fs::read(f.home().join("walks")).unwrap();
+        assert_eq!(walks(), b"walk\n");
+        // A new ignore rule, or an explicit refresh, tries again at once.
+        f.write(".gitignore", "/generated/\n");
+        let token = Cancellation::default();
+        assert!(git.status(&repo, &token).await.unwrap().0.untracked_unknown);
+        assert_eq!(walks(), b"walk\nwalk\n");
+        git.untracked.forget(&repo);
+        std::fs::write(f.home().join("fast"), []).unwrap();
+        assert!(!git.status(&repo, &token).await.unwrap().0.untracked_unknown);
+        assert_eq!(walks(), b"walk\nwalk\nwalk\n");
     }
 
     #[test]

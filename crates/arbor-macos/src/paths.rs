@@ -125,6 +125,15 @@ impl Window {
 }
 
 impl Panel {
+    /// A failed refresh canceled whatever this panel was loading.
+    pub fn reload(&mut self, session: &mut Session) {
+        self.selected = -2;
+        if let Mode::Paths(data) = &self.mode
+            && data.pending
+        {
+            session.request(Query::FilterFiles(data.files.clone(), data.query.clone()));
+        }
+    }
     pub fn filter_paths(&mut self, session: &mut Session) {
         let Mode::Paths(data) = &mut self.mode else {
             return;

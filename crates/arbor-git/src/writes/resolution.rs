@@ -488,20 +488,11 @@ impl Transaction<'_> {
         );
         self.saved_resolution = Some(saved);
         // Never stage a replacement that arrived between review and Git's
-        // index lock. Feed Git only the reviewed bytes and explicit mode.
+        // index lock. Check the prepared bytes and use the reviewed mode.
         let mut resolved = None;
         let mut staged = None;
         let mut input = if let Some(v) = result {
-            // Apply the path's line ending rules exactly as git add would.
-            let args: [&OsStr; 5] = [
-                "hash-object".as_ref(),
-                "-w".as_ref(),
-                "--stdin".as_ref(),
-                "--path".as_ref(),
-                OsStr::from_bytes(path.bytes()),
-            ];
-            let raw = self.run(&args, v.bytes).await?;
-            let id = Oid::parse(raw.trim_ascii()).context("Invalid result object.")?;
+            let id = self.staged_blob(path).await?;
             let stored = self.read(&["cat-file", "blob", id.full()]).await?;
             ensure!(
                 only_line_endings(v.bytes, &stored),

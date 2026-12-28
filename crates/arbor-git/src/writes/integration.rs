@@ -8,6 +8,9 @@ impl Transaction<'_> {
         let op = s.operation;
         let mut originals = Vec::new();
         let mut untracked = None;
+        let mut folders = Vec::new();
+        let mut listed = Vec::new();
+        let mut input = Vec::new();
         let mut destinations = super::rebase_paths::Destinations::default();
         let starting = matches!(step, Integration::Merge(..) | Integration::Apply(..));
         if starting {
@@ -150,6 +153,10 @@ impl Transaction<'_> {
                         })
                         .collect();
                     for path in paths {
+                        if vacated.contains(path) && files::is_folder(&s.repo, path) {
+                            folders.push(path.clone());
+                            continue;
+                        }
                         let expected = if files::vacant(&s.repo, path)? {
                             None
                         } else {
@@ -162,8 +169,37 @@ impl Transaction<'_> {
                         };
                         originals.push((path, expected));
                     }
+                    for folder in &folders {
+                        let args: [&OsStr; 4] = [
+                            "ls-files".as_ref(),
+                            "-z".as_ref(),
+                            "--".as_ref(),
+                            OsStr::from_bytes(folder.bytes()),
+                        ];
+                        for name in self.read(&args).await?.split(|b| *b == 0) {
+                            if !name.is_empty() {
+                                listed.push(RepoPath::new(name).context("Invalid index path.")?);
+                            }
+                        }
+                    }
+                    files::check_folders(&s.repo, step.title(), &self.token, &folders, &listed)?;
                 }
-                vec![command, flag]
+                if step == &Integration::Continue && op != Operation::Rebase {
+                    // Git strips every line that starts with its comment mark
+                    // when it finishes by itself. This is the same commit, with
+                    // the text that was approved.
+                    let prepared = s.prepared_message.as_deref().unwrap_or_default();
+                    input = arbor_app::message::prepared_text(prepared).into_bytes();
+                    ensure!(!input.trim_ascii().is_empty(), "Enter a commit message.");
+                    let mut commit = vec!["commit", "--cleanup=verbatim"];
+                    if s.identity.as_ref().is_some_and(|i| i.signing_enabled()) {
+                        commit.push("--gpg-sign");
+                    }
+                    commit.extend(["-F", "-"]);
+                    commit
+                } else {
+                    vec![command, flag]
+                }
             }
         };
         if starting && s.identity.as_ref().is_some_and(|i| i.signing_enabled()) {
@@ -209,6 +245,7 @@ impl Transaction<'_> {
         self.protect_tip(tip).await?;
         self.ready_checked(|| {
             check_paths()?;
+            files::check_folders(&s.repo, step.title(), &plan.cancel, &folders, &listed)?;
             if let Some(tree) = &approved_tree {
                 tree.check(&s.repo)?;
             }
@@ -249,7 +286,7 @@ impl Transaction<'_> {
                     .map(|dir| (dir.path().to_owned(), s.repo.git_dir.canonical.clone()));
             }
         }
-        let result = self.run_with(&git, &args, &[]).await;
+        let result = self.run_with(&git, &args, &input).await;
         drop(session);
         if approved_tree.is_some() {
             self.token.report_phase("Verifying the result");

@@ -269,10 +269,7 @@ impl Window {
                     Some((change.side, change.path.clone()))
                 })
             });
-        let place = self.diff_position(false).map(|mut anchor| {
-            anchor.marks = self.detail.as_deref().and_then(gutter::selected);
-            anchor
-        });
+        let place = self.refresh_anchor();
         self.show_changes(s);
         if !self.work.history {
             self.selection_changed();
@@ -287,7 +284,10 @@ impl Window {
             }
         }
         // Used only if the same comparison loads again with the same bytes.
-        self.work.anchor = place;
+        // With no diff on screen yet, keep the position that is still waiting.
+        if place.is_some() {
+            self.work.anchor = place;
+        }
         self.restore_pane(focus);
     }
     pub fn remember(&mut self) {
@@ -415,7 +415,7 @@ impl Window {
             OPERATION_INFO => !idle,
             CONTINUE => s.continue_allowed(),
             SKIP => s.skip_allowed(),
-            ABORT => in_sequence,
+            ABORT => in_sequence && !s.status.untracked_unknown,
             RESOLVE => {
                 s.resolution_allowed()
                     && current.is_some_and(|c| {
@@ -481,7 +481,7 @@ impl Window {
                         .as_deref()
                         .is_some_and(|v| gutter::selection_count(v) > 0)
             }
-            DISCARD => ready && self.discard_ready(s),
+            DISCARD => ready && !s.status.untracked_unknown && self.discard_ready(s),
             FILE => {
                 ready
                     && current.is_some_and(|c| {
@@ -504,7 +504,12 @@ impl Window {
                         .history_target()
                         .is_some_and(|c| !c.shallow && c.parents.len() <= 1)
             }
-            SAVE_STASH => ready && !clean && s.features.stash_save_limit().is_none(),
+            SAVE_STASH => {
+                ready
+                    && !clean
+                    && !s.status.untracked_unknown
+                    && s.features.stash_save_limit().is_none()
+            }
             hunks::FOLD_HUNK => self.focused_hunk().is_some(),
             NEXT_HUNK | PREVIOUS_HUNK => {
                 self.work.patch.is_some() && !self.work.document.hunks.is_empty()

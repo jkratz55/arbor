@@ -95,6 +95,7 @@ impl crate::Snapshot {
 
     pub fn skip_allowed(&self) -> bool {
         self.sequence_commit.is_some()
+            && !self.status.untracked_unknown
             && match self.operation {
                 crate::Operation::Rebase => self
                     .rebase_stop

@@ -261,6 +261,8 @@ pub enum Query {
     Probe,
     Inspect(PathBuf),
     Status(Arc<Checkout>),
+    /// A refresh the user asked for. Repeat scans that were given up earlier.
+    Rescan(Arc<Checkout>),
 }
 impl Query {
     fn slot(&self) -> Slot {
@@ -313,7 +315,7 @@ impl Query {
             Self::Local(Local::Privacy(_)) => Slot::Privacy,
             Self::Local(_) => Slot::Local,
             Self::Inspect(_) => Slot::Library,
-            Self::Status(_) => Slot::Status,
+            Self::Status(_) | Self::Rescan(_) => Slot::Status,
         }
     }
 }

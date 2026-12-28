@@ -506,6 +506,24 @@ impl Window {
         {
             return Some(Operation::MISSING_INDEX_REASON);
         }
+        if s.status.untracked_unknown
+            && matches!(
+                tag,
+                SKIP | ABORT
+                    | CONTINUE
+                    | DISCARD
+                    | SAVE_STASH
+                    | PULL
+                    | TRACK
+                    | SWITCH
+                    | REBASE
+                    | MERGE
+                    | PICK
+                    | REVERT
+            )
+        {
+            return Some(arbor_domain::Status::UNTRACKED_UNKNOWN);
+        }
         let idle = s.operation == Operation::Idle;
         let head = &s.status.head;
         Some(match tag {

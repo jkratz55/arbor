@@ -6092,7 +6092,7 @@ async fn pick_continue_rejects_other_contents_after_a_successful_exit() {
 export GIT_CONFIG_NOSYSTEM=1
 unset XDG_CONFIG_HOME
 for arg in "$@"; do
-    if [ "$arg" = --continue ]; then
+    if [ "$arg" = commit ]; then
         printf 'external change\n' > limits
         /usr/bin/git add limits || exit 1
     fi
@@ -10061,7 +10061,7 @@ exec /usr/bin/git "$@"
             verb = if committed {
                 "update-index"
             } else {
-                "hash-object -w --stdin"
+                "add --force --sparse"
             },
             do_write = if committed {
                 "/usr/bin/git \"$@\""
@@ -10983,7 +10983,7 @@ async fn pruned_push_blocks_only_commits_that_could_have_been_in_it() {
 
 #[tokio::test]
 async fn stale_tracking_branch_is_named_and_deleted_only_when_the_server_agrees() {
-    use arbor_app::operations::{ReferenceEdit, StaleTracking, Transfer};
+    use arbor_app::operations::{ReferenceEdit, StaleTracking, TrackingProblem, Transfer};
     let t = Test::new(Fixture::new("sha1"));
     t.f.write("file", "base\n");
     t.f.git(&["add", "."]);
@@ -11017,7 +11017,7 @@ async fn stale_tracking_branch_is_named_and_deleted_only_when_the_server_agrees(
     let error = fetch().await.unwrap_err();
     let stale = error.downcast_ref::<StaleTracking>().unwrap();
     assert_eq!((stale.branch.as_str(), &stale.tip), ("topic", &base));
-    assert!(stale.stopped_fetch);
+    assert_eq!(stale.problem, TrackingProblem::StoppedFetch);
     assert!(
         t.execute(untrack("topic", &stale.tip))
             .await
@@ -11038,7 +11038,8 @@ async fn stale_tracking_branch_is_named_and_deleted_only_when_the_server_agrees(
     let error = t.git.prepare(&s, Transfer::Publish, "origin", &c).await;
     let error = error.unwrap_err();
     let stale = error.downcast_ref::<StaleTracking>().unwrap();
-    assert!(!stale.stopped_fetch && stale.branch == "gone");
+    assert_eq!(stale.problem, TrackingProblem::SameName);
+    assert_eq!(stale.branch, "gone");
     t.execute(untrack("gone", &stale.tip)).await.unwrap();
     let s = t.snapshot().await;
     let plan = t.git.prepare(&s, Transfer::Publish, "origin", &c).await;
@@ -11286,4 +11287,206 @@ async fn region_editing_handles_banners_and_open_endings_and_explains_refusals()
         };
         assert!(shown.contains(reason));
     }
+}
+
+#[tokio::test]
+async fn resolving_keeps_crlf_exactly_when_git_add_would() {
+    use arbor_domain::conflict::WholeChoice;
+    let c = Cancellation::default();
+    for (attributes, autocrlf) in [
+        ("", Some("input")),
+        ("", Some("true")),
+        ("* text=auto\n", None),
+        ("* text\n", None),
+    ] {
+        for choice in [WholeChoice::WorkingFile, WholeChoice::Right] {
+            let side = |body: &str| format!("a\r\n{body}\r\nc\r\n");
+            let f = conflict_in("", &side("b"), &side("ours"), &side("theirs"));
+            if !attributes.is_empty() {
+                f.write(".git/info/attributes", attributes);
+            }
+            if let Some(value) = autocrlf {
+                f.git(&["config", "core.autocrlf", value]);
+            }
+            f.write("file", side("merged"));
+            // An ignored name is still the tracked, conflicted file.
+            f.write(".git/info/exclude", "file\n");
+            let t = Test::new(f);
+            let (s, change) = conflict_of(&t).await;
+            let file = t.git.whole_conflict(&s, &change, &c).await.unwrap();
+            let action = Action::ResolveFile(Arc::new(file), choice);
+            assert!(t.execute(action).await.unwrap().verified);
+            let stored = t.f.git(&["show", ":file"]);
+            t.f.git(&["update-index", "--unresolve", "file"]);
+            t.f.git(&["add", "-f", "file"]);
+            assert_eq!(stored, t.f.git(&["show", ":file"]));
+            // Only an explicit text rule normalizes a file stored with CRLF.
+            assert_eq!(stored.contains(&b'\r'), attributes != "* text\n");
+        }
+    }
+}
+
+#[tokio::test]
+async fn abort_restores_a_file_that_became_a_folder_unless_the_folder_has_other_files() {
+    for renamed in [true, false] {
+        let t = Test::new(Fixture::new("sha1"));
+        let tracked = "a tracked line\n".repeat(20);
+        t.f.write("tool", &tracked);
+        t.f.write("other", "base\n");
+        t.f.write(".gitignore", "*.log\n");
+        t.f.git(&["add", "."]);
+        t.f.git(&["commit", "-m", "Base"]);
+        t.f.git(&["switch", "-c", "topic"]);
+        t.f.git(&["rm", "tool"]);
+        let body = if renamed { &tracked } else { "unrelated\n" };
+        t.f.write("tool/cafe\u{301}/main", body);
+        t.f.write("other", "topic\n");
+        t.f.git(&["add", "."]);
+        t.f.git(&["commit", "-m", "Folder"]);
+        t.f.git(&["switch", "main"]);
+        t.f.write("other", "main\n");
+        t.f.git(&["commit", "-am", "Main"]);
+        let merge = t.f.command().args(["merge", "topic"]).output().unwrap();
+        assert!(!merge.status.success());
+        t.f.write("tool/cache.log", "private\n");
+        let abort = || Action::Integrate(Integration::Abort);
+        let error = t.execute(abort()).await.unwrap_err();
+        let stop = error
+            .downcast_ref::<arbor_app::operations::CheckoutObstruction>()
+            .unwrap();
+        assert_eq!(stop.paths[0].bytes(), b"tool/cache.log");
+        assert_eq!(t.snapshot().await.operation, Operation::Merge);
+        fs::remove_file(t.f.root.join("tool/cache.log")).unwrap();
+        assert!(t.execute(abort()).await.unwrap().verified);
+        assert_eq!(fs::read(t.f.root.join("tool")).unwrap(), tracked.as_bytes());
+    }
+}
+
+#[tokio::test]
+async fn continue_commits_the_approved_message_for_merge_pick_and_revert() {
+    let c = Cancellation::default();
+    let body = "Approved\n\n## Notes\n#12 tracks this  \nlast line";
+    for (verb, cleanup) in [
+        ("merge", None),
+        ("cherry-pick", Some("strip")),
+        ("revert", Some("scissors")),
+    ] {
+        let t = Test::new(Fixture::new("sha1"));
+        t.f.write("file", "base\n");
+        t.f.git(&["add", "."]);
+        t.f.git(&["commit", "-m", "Base"]);
+        t.f.git(&["switch", "-c", "topic"]);
+        t.f.write("file", "topic\n");
+        let author = "Other Person <other@example.invalid>";
+        t.f.git(&[
+            "commit",
+            "--cleanup=verbatim",
+            "-am",
+            body,
+            "--author",
+            author,
+        ]);
+        if verb == "revert" {
+            t.f.write("file", "later\n");
+            t.f.git(&["commit", "-am", "Later"]);
+        } else {
+            t.f.git(&["switch", "main"]);
+            t.f.write("file", "main\n");
+            t.f.git(&["commit", "-am", "Main"]);
+        }
+        if let Some(value) = cleanup {
+            t.f.git(&["config", "commit.cleanup", value]);
+        }
+        let args = match verb {
+            "merge" => vec!["merge", "-m", body, "topic"],
+            "revert" => vec!["revert", "--no-edit", "HEAD~1"],
+            _ => vec![verb, "topic"],
+        };
+        assert!(!t.f.command().args(args).output().unwrap().status.success());
+        let (s, change) = conflict_of(&t).await;
+        let data = Arc::new(t.git.conflict(&s, &change, &c).await.unwrap());
+        t.execute(Action::Resolve(data, "resolved\n".into()))
+            .await
+            .unwrap();
+        let shown = t.snapshot().await.prepared_message.clone().unwrap();
+        assert!(shown.contains("Conflicts:"));
+        let receipt = t.execute(Action::Integrate(Integration::Continue)).await;
+        assert!(receipt.unwrap().verified, "{verb}");
+        let message = String::from_utf8(t.f.git(&["log", "-1", "--format=%B"])).unwrap();
+        assert_eq!(
+            message.trim_end(),
+            arbor_app::message::prepared_text(&shown).trim_end()
+        );
+        assert!(!message.contains("Conflicts:"));
+        if verb != "revert" {
+            assert_eq!(message.trim_end(), body);
+        }
+        let name = t.f.git(&["log", "-1", "--format=%an"]);
+        assert_eq!(name.starts_with(b"Other"), verb == "cherry-pick");
+        assert_eq!(t.snapshot().await.operation, Operation::Idle);
+    }
+}
+
+#[tokio::test]
+async fn publish_stops_first_when_a_tracking_branch_shares_part_of_the_name() {
+    use arbor_app::operations::{StaleTracking, TrackingProblem, Transfer};
+    let t = Test::new(Fixture::mixed("sha1"));
+    let server = t.f.home().join("server.git");
+    let url = server.to_str().unwrap();
+    t.f.git(&["init", "--bare", url]);
+    t.f.git(&["remote", "add", "origin", url]);
+    let c = Cancellation::default();
+    for (tracked, target) in [("topic", "topic/sub"), ("topic/sub", "topic")] {
+        let name = format!("refs/remotes/origin/{tracked}");
+        t.f.git(&["update-ref", &name, "HEAD"]);
+        // A shared prefix alone is an ordinary, different branch.
+        t.f.git(&["update-ref", "refs/remotes/origin/topical", "HEAD"]);
+        let s = t.snapshot().await;
+        let plan = t
+            .git
+            .prepare_target(&s, Transfer::Publish, "origin", Some(target), &c)
+            .await;
+        let error = plan.unwrap_err();
+        let stale = error.downcast_ref::<StaleTracking>().unwrap();
+        assert_eq!(stale.branch, tracked);
+        assert_eq!(stale.problem, TrackingProblem::Overlaps(target.into()));
+        t.f.git(&["update-ref", "-d", &name]);
+    }
+    let s = t.snapshot().await;
+    t.git
+        .prepare_target(&s, Transfer::Publish, "origin", Some("topic"), &c)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn unknown_untracked_files_still_allow_resolving_and_finishing_a_merge() {
+    let c = Cancellation::default();
+    let f = conflict_in("", "a\n", "ours\n", "theirs\n");
+    // Fail the listing the way an oversized one does, without the wait.
+    let shim = f.git_script(
+        r#"#!/bin/sh
+export GIT_CONFIG_NOSYSTEM=1
+unset XDG_CONFIG_HOME
+case " $* " in
+    *" --untracked-files=all "*)
+        yes "? $(printf '%0900d' 0)" | tr '\n' '\000' | head -c 34000000
+        exit 0 ;;
+esac
+exec /usr/bin/git "$@"
+"#,
+    );
+    let mut t = Test::new(f);
+    t.git = Runner::new(shim, t.f.home().to_owned()).unwrap();
+    let (s, change) = conflict_of(&t).await;
+    assert!(s.status.untracked_unknown && !s.skip_allowed());
+    let error = t.execute(Action::Integrate(Integration::Abort)).await;
+    assert!(error.unwrap_err().to_string().contains("untracked files"));
+    let data = Arc::new(t.git.conflict(&s, &change, &c).await.unwrap());
+    t.execute(Action::Resolve(data, "both\n".into()))
+        .await
+        .unwrap();
+    let finish = Action::Integrate(Integration::Continue);
+    assert!(t.execute(finish).await.unwrap().verified);
+    assert_eq!(t.f.git(&["show", "HEAD:file"]), b"both\n");
 }

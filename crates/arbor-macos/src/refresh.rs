@@ -162,6 +162,8 @@ impl Window {
         }
         if let Some(old) = self.stale_banner.take() {
             old.removeFromSuperview();
+        } else {
+            self.frozen_status = Some(self.status.stringValue());
         }
         freeze(&root, &mut self.frozen);
         self.work.compose.submitted = None;
@@ -234,7 +236,13 @@ impl Window {
                 button.setBezelColor(color.as_deref());
             }
         }
-        self.status_summary();
+        // A panel uses the same line for its own notes.
+        if let Some(text) = self.frozen_status.take() {
+            self.status.setStringValue(&text);
+        }
+        if let Some(panel) = &mut self.panel {
+            panel.reload(&mut self.session);
+        }
     }
     pub fn check_for_changes(&mut self) {
         if self.checkout.is_some() && self.session.changed() {

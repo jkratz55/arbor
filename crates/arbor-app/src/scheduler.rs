@@ -86,6 +86,7 @@ impl Scheduler {
         use Query::*;
         let repo = match query {
             Status(r)
+            | Rescan(r)
             | OpenFile(r, ..)
             | Files(r, ..)
             | Trace(r, ..)

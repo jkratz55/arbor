@@ -388,6 +388,40 @@ impl Transaction<'_> {
         private::prepare(self.git, repo.clone(), self.token.clone()).await
     }
 
+    /// Let Git convert the saved file against a private copy of this index. It
+    /// keeps CRLF when the current version already has it, which a plain
+    /// hash-object cannot know.
+    pub(super) async fn staged_blob(&self, path: &RepoPath) -> Result<Oid> {
+        let private = self.private_index().await?;
+        let name = OsStr::from_bytes(path.bytes());
+        let add: [&OsStr; 5] = [
+            "add".as_ref(),
+            "--force".as_ref(),
+            "--sparse".as_ref(),
+            "--".as_ref(),
+            name,
+        ];
+        self.run_with(&private.runner, &add, &[]).await?;
+        let list: [&OsStr; 5] = [
+            "ls-files".as_ref(),
+            "--stage".as_ref(),
+            "-z".as_ref(),
+            "--".as_ref(),
+            name,
+        ];
+        let row = private.runner.read(self.root(), &list, &self.token).await?;
+        let entry = row
+            .strip_suffix([&b"\t"[..], path.bytes(), &[0]].concat().as_slice())
+            .context("Git did not prepare exactly this file.")?;
+        let mut fields = entry.split(|b| *b == b' ').skip(1);
+        let id = Oid::parse(fields.next().unwrap_or_default()).context("Invalid prepared file.")?;
+        ensure!(
+            fields.next() == Some(b"0".as_slice()) && fields.next().is_none(),
+            "Git did not resolve this file in the prepared index."
+        );
+        Ok(id)
+    }
+
     /// write-tree may refresh the cache-tree extension. Use the private
     /// copy so a live index rewrite cannot be confused with our own. Check
     /// the source again after the final semantic validation, before Running.

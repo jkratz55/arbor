@@ -401,7 +401,21 @@ impl Window {
                 NSEventType::KeyDown,NSPoint::new(0.,0.), NSEventModifierFlags::empty(),0.,view.window().unwrap().windowNumber(),None,text,text,repeat,code).unwrap();
             view.keyDown(&event);
         };
+        // A refresh of the checkout must not change what Stage Lines acts on.
+        if self.ticks == 931 && self.work.anchor.is_none() && !self.work.probed_refresh {
+            self.work.probed_refresh = true;
+            assert!(self.window.makeFirstResponder(Some(&view)));
+            let pair =
+                ["prepare();", "finish();"].map(|text| view.string().rangeOfString(&ns(text)));
+            copy_probe::select_ranges(&view, &pair);
+            assert_eq!(self.selected_records(LINES).len(), 2);
+            let state = self.snapshot.clone().unwrap();
+            self.show_update(state);
+            assert!(self.work.anchor.is_some() && self.work.patch.is_none());
+            return;
+        }
         if self.ticks == 931 {
+            assert_eq!(self.selected_records(LINES).len(), 2);
             assert!(self.window.makeFirstResponder(Some(&view)));
             let rows = self.work.document.changed.clone();
             assert_eq!(rows.len(), 3);

@@ -4,20 +4,31 @@
 use super::*;
 use arbor_domain::FileIdentity;
 use rusqlite::{Transaction, TransactionBehavior};
+use std::{collections::HashMap, sync::LazyLock};
 
 /// First byte of a current fingerprint, plus one for a bare repository.
 /// Older fingerprints start with the bare flag alone.
 const CURRENT: u8 = 2;
 
+/// Volumes seen by this process. A drive can be ejected while its window stays
+/// open, and a draft typed then must reach the row it was loaded from.
+static SEEN: LazyLock<Mutex<HashMap<FileIdentity, [u8; 16]>>> = LazyLock::new(Mutex::default);
+
 /// Read the volume behind the path only while it is still the same folder.
-/// Otherwise keep the device number, which cannot match a stored volume.
+/// Otherwise use what this folder reported earlier. A folder never seen here
+/// keeps its device number, which cannot match a stored volume.
 fn volume(folder: &FileIdentity) -> [u8; 16] {
+    let mut seen = SEEN.lock().unwrap_or_else(|poison| poison.into_inner());
     let same = folder
         .canonical
         .symlink_metadata()
         .is_ok_and(|m| (m.dev(), m.ino()) == (folder.device, folder.inode));
     if same && let Some(id) = arbor_volume::uuid(&folder.canonical) {
+        seen.insert(folder.clone(), id);
         return id;
+    }
+    if let Some(id) = seen.get(folder) {
+        return *id;
     }
     let mut id = *b"device\0\0\0\0\0\0\0\0\0\0";
     id[8..].copy_from_slice(&folder.device.to_le_bytes());
@@ -71,22 +82,37 @@ pub(super) fn saved_open_name(identity: &[u8]) -> Result<String> {
     ))
 }
 
-/// Device numbers of an older fingerprint for the same three folders.
-fn earlier(repo: &Checkout, identity: &[u8]) -> Option<[u64; 3]> {
-    let mut rest = identity.strip_prefix(&[u8::from(repo.bare)])?;
-    let mut devices = [0; 3];
-    for (folder, device) in [&repo.root, &repo.git_dir, &repo.common]
-        .into_iter()
-        .zip(&mut devices)
-    {
-        let (raw, tail) = rest.split_first_chunk::<8>()?;
-        *device = u64::from_le_bytes(*raw);
-        rest = tail
-            .strip_prefix(&folder.inode.to_le_bytes())?
-            .strip_prefix(folder.canonical.as_os_str().as_bytes())?
-            .strip_prefix(&[0])?;
+struct Folder<'a> {
+    device: u64,
+    inode: &'a [u8],
+    path: &'a [u8],
+}
+impl Folder<'_> {
+    /// The same directory, on whichever device it was last seen.
+    fn is(&self, folder: &FileIdentity) -> bool {
+        self.inode == folder.inode.to_le_bytes()
+            && self.path == folder.canonical.as_os_str().as_bytes()
     }
-    rest.is_empty().then_some(devices)
+}
+
+/// The root, Git directory and common directory of an older fingerprint.
+fn folders(identity: &[u8]) -> Option<(bool, [Folder<'_>; 3])> {
+    let (kind @ (0 | 1), mut rest) = identity.split_first()? else {
+        return None;
+    };
+    let mut next = || -> Option<Folder<'_>> {
+        let (device, tail) = rest.split_first_chunk::<8>()?;
+        let (inode, tail) = tail.split_at_checked(8)?;
+        let end = tail.iter().position(|b| *b == 0)?;
+        rest = &tail[end + 1..];
+        Some(Folder {
+            device: u64::from_le_bytes(*device),
+            inode,
+            path: &tail[..end],
+        })
+    };
+    let all = [next()?, next()?, next()?];
+    rest.is_empty().then_some((*kind == 1, all))
 }
 
 impl Database {
@@ -94,39 +120,88 @@ impl Database {
     /// The path and directory numbers must match. Trust also needs the same
     /// device, since another volume can be mounted at the same path.
     pub(super) fn adopt(&self, repo: &Checkout) -> Result<()> {
-        const OLD: &str =
-            "SELECT identity FROM bookmarks WHERE substr(identity,1,1) IN (x'00',x'01')
-            UNION SELECT checkout FROM drafts WHERE substr(checkout,1,1) IN (x'00',x'01')
-            UNION SELECT checkout FROM operations WHERE substr(checkout,1,1) IN (x'00',x'01')";
         let mut conn = self.lock()?;
-        let found = |db: &Connection| -> Result<Vec<(Vec<u8>, [u64; 3])>> {
-            let mut query = db.prepare(OLD)?;
-            let rows = query
-                .query_map([], |r| r.get::<_, Vec<u8>>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows
-                .into_iter()
-                .filter_map(|id| earlier(repo, &id).map(|devices| (id, devices)))
-                .collect())
-        };
-        if found(&conn)?.is_empty() {
+        if Older::find(&conn, repo)?.is_empty() {
             return Ok(());
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for (old, devices) in found(&tx)? {
-            move_rows(&tx, repo, &old, devices)?;
+        let older = Older::find(&tx, repo)?;
+        for (identity, same_device) in &older.checkouts {
+            move_checkout(&tx, repo, identity, *same_device)?;
+        }
+        for shared in &older.shared {
+            tx.execute(
+                "UPDATE operations SET shared=?1 WHERE shared=?2",
+                params![shared_key(repo).as_bytes(), shared],
+            )?;
         }
         tx.commit()?;
         Ok(())
     }
 }
 
-fn move_rows(tx: &Transaction<'_>, repo: &Checkout, old: &[u8], devices: [u64; 3]) -> Result<()> {
+/// Rows an earlier schema saved for this checkout, and separately for its
+/// common directory. Linked worktrees share the second kind, so whichever is
+/// opened first has to bring the push history along.
+struct Older {
+    checkouts: Vec<(Vec<u8>, bool)>,
+    shared: Vec<Vec<u8>>,
+}
+impl Older {
+    fn is_empty(&self) -> bool {
+        self.checkouts.is_empty() && self.shared.is_empty()
+    }
+
+    fn find(db: &Connection, repo: &Checkout) -> Result<Self> {
+        const OLD: &str =
+            "SELECT identity FROM bookmarks WHERE substr(identity,1,1) IN (x'00',x'01')
+            UNION SELECT checkout FROM drafts WHERE substr(checkout,1,1) IN (x'00',x'01')
+            UNION SELECT checkout FROM operations WHERE substr(checkout,1,1) IN (x'00',x'01')";
+        let ours = [&repo.root, &repo.git_dir, &repo.common];
+        // An older shared key has no path. The current device finds it even
+        // after the repository was moved. Any device a fingerprint recorded
+        // for the same common directory finds it after a reconnect.
+        let mut devices = std::collections::BTreeSet::from([repo.common.device]);
+        let mut checkouts = Vec::new();
+        let mut query = db.prepare(OLD)?;
+        for identity in query.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
+            let identity = identity?;
+            let Some((bare, saved)) = folders(&identity) else {
+                continue;
+            };
+            if saved[2].is(&repo.common) {
+                devices.insert(saved[2].device);
+            }
+            if bare == repo.bare && saved.iter().zip(ours).all(|(old, now)| old.is(now)) {
+                let same = saved
+                    .iter()
+                    .zip(ours)
+                    .all(|(old, now)| old.device == now.device);
+                checkouts.push((identity, same));
+            }
+        }
+        let mut known = db.prepare("SELECT EXISTS(SELECT 1 FROM operations WHERE shared=?1)")?;
+        let mut shared = Vec::new();
+        for device in devices {
+            let key = format!("{device}-{}", repo.common.inode).into_bytes();
+            if known.query_row([&key], |r| r.get(0))? {
+                shared.push(key);
+            }
+        }
+        Ok(Self { checkouts, shared })
+    }
+}
+
+fn move_checkout(
+    tx: &Transaction<'_>,
+    repo: &Checkout,
+    old: &[u8],
+    same_device: bool,
+) -> Result<()> {
     let new = fingerprint(repo);
-    let same = devices == [&repo.root, &repo.git_dir, &repo.common].map(|f| f.device);
     tx.execute(
         "UPDATE bookmarks SET identity=?1,trusted=trusted AND ?3 WHERE identity=?2",
-        params![new, old, same],
+        params![new, old, same_device],
     )?;
     // A device change could already have split one draft into several rows.
     tx.execute(
@@ -141,12 +216,6 @@ fn move_rows(tx: &Transaction<'_>, repo: &Checkout, old: &[u8], devices: [u64; 3
     tx.execute(
         "UPDATE operations SET checkout=?1 WHERE checkout=?2",
         params![new, old],
-    )?;
-    // Linked worktrees share this key and move together.
-    let shared = format!("{}-{}", devices[2], repo.common.inode);
-    tx.execute(
-        "UPDATE operations SET shared=?1 WHERE shared=?2",
-        params![shared_key(repo).as_bytes(), shared.as_bytes()],
     )?;
     Ok(())
 }
@@ -204,6 +273,79 @@ mod tests {
             format!("open-42-{}.lock", repo.root.inode)
         );
         assert!(saved_open_name(&old[..9]).is_err());
+    }
+
+    #[test]
+    fn shared_history_follows_a_linked_worktree_and_a_moved_repository() {
+        use arbor_app::operations::Journal;
+        for moved in [false, true] {
+            let f = arbor_fixtures::Fixture::new("sha1");
+            let db = Database::open(&f.home().join("db")).unwrap();
+            let main = checkout(&f.root);
+            let device = main.common.device;
+            db.lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO operations(id,checkout,shared,action,phase,finished,remote_name,destination,proposed_tip)
+                     VALUES(1,?1,?2,'Push','Uncertain',1,'origin','refs/heads/topic',?3)",
+                    params![
+                        old_fingerprint(&main, device),
+                        format!("{device}-{}", main.common.inode).as_bytes(),
+                        "a".repeat(40)
+                    ],
+                )
+                .unwrap();
+            let opened = if moved {
+                let path = f.home().join("moved");
+                fs::rename(&f.root, &path).unwrap();
+                checkout(&path)
+            } else {
+                // Its own root, with the common directory of the main checkout.
+                let side = f.home().join("side");
+                fs::create_dir(&side).unwrap();
+                Checkout {
+                    common: main.common.clone(),
+                    ..checkout(&side)
+                }
+            };
+            drop(db.checkout_lease(&opened, CheckoutUse::Open).unwrap());
+            assert_eq!(db.publication_candidates(&opened).unwrap().len(), 1);
+            // The entry itself still belongs to the main checkout.
+            assert!(
+                db.timeline(&opened, false)
+                    .unwrap()
+                    .iter()
+                    .all(|e| e.sibling)
+            );
+            assert_eq!(db.timeline(&opened, true).unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_draft_typed_while_the_folder_is_away_is_found_again() {
+        let f = arbor_fixtures::Fixture::new("sha1");
+        let db = Database::open(&f.home().join("db")).unwrap();
+        let repo = checkout(&f.root);
+        db.draft(&repo, &[1], Some((5, "before".into()))).unwrap();
+        let away = f.home().join("away");
+        fs::rename(&f.root, &away).unwrap();
+        for replaced in [false, true] {
+            if replaced {
+                // Another folder at the path must not receive or lose anything.
+                fs::create_dir(&f.root).unwrap();
+                let other = checkout(&f.root);
+                assert_eq!(db.draft(&other, &[1], None).unwrap().1, "");
+            }
+            let revision = 6 + i64::from(replaced);
+            db.draft(&repo, &[1], Some((revision, "typed while away".into())))
+                .unwrap();
+        }
+        fs::remove_dir(&f.root).unwrap();
+        fs::rename(&away, &f.root).unwrap();
+        assert_eq!(
+            db.draft(&repo, &[1], None).unwrap(),
+            (7, "typed while away".into())
+        );
     }
 
     #[test]

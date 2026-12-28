@@ -687,7 +687,7 @@ exec /usr/bin/git "$@"
 unset XDG_CONFIG_HOME
 export GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
 case " $* " in
-    *" hash-object -w --stdin "*)
+    *" add --force --sparse "*)
         if [ "$(cat "$HOME/fail")" = before ]; then
             echo before >> "$HOME/attempts"
             exit 73

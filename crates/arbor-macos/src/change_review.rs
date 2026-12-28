@@ -239,7 +239,7 @@ impl Window {
         };
         let panel = NSAlert::new(mt());
         panel.setMessageText(&ns(&format!("Continue {verb} on {}?", head.label())));
-        panel.setInformativeText(ns_string!("Git will commit the staged result using the prepared message, subject to cleanup, hooks and signing. Remaining unstaged edits stay out of the commit."));
+        panel.setInformativeText(ns_string!("Git will commit the staged result using the message below, subject to hooks and signing. Remaining unstaged edits stay out of the commit."));
         let area = view(rect(0., 0., 740., 361.));
         fill(&area, &NSColor::windowBackgroundColor());
         label(
@@ -274,6 +274,7 @@ impl Window {
             paths.push_str(&change.path.display());
             paths.push('\n');
         }
+        let prepared = arbor_app::message::prepared_text(prepared);
         let message = prepared
             .lines()
             .map(|line| arbor_domain::display_bytes(line.as_bytes()))

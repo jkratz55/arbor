@@ -93,6 +93,70 @@ pub(super) fn conflict_sibling(
     Ok(None)
 }
 
+pub(super) fn is_folder(repo: &Checkout, path: &RepoPath) -> bool {
+    repo.root
+        .canonical
+        .join(OsStr::from_bytes(path.bytes()))
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir())
+}
+
+/// Git may store a name composed that the disk returns decomposed.
+fn composed(path: &RepoPath) -> Vec<u8> {
+    use unicode_normalization::UnicodeNormalization;
+    match std::str::from_utf8(path.bytes()) {
+        Ok(text) => text.nfc().collect::<String>().into_bytes(),
+        Err(_) => path.bytes().to_vec(),
+    }
+}
+
+/// Backing out turns these folders into files again, and Git deletes ignored
+/// contents without asking. Stop if one holds anything the index does not.
+pub(super) fn check_folders(
+    repo: &Arc<Checkout>,
+    action: &'static str,
+    token: &Cancellation,
+    folders: &[RepoPath],
+    listed: &[RepoPath],
+) -> Result<()> {
+    let listed: std::collections::HashSet<_> = listed.iter().map(composed).collect();
+    let mut extra = Vec::new();
+    let mut count = 0;
+    let mut remaining = 100_000;
+    let mut pending = folders.to_vec();
+    while let Some(folder) = pending.pop() {
+        let path = repo.root.canonical.join(OsStr::from_bytes(folder.bytes()));
+        for entry in fs::read_dir(path)? {
+            ensure!(!token.canceled(), "Canceled");
+            remaining = i32::checked_sub(remaining, 1)
+                .filter(|left| *left > 0)
+                .context("Too many files to check safely. Finish this operation with Git.")?;
+            let entry = entry?;
+            let name = [folder.bytes(), b"/", entry.file_name().as_bytes()].concat();
+            let child = RepoPath::new(&name)
+                .context("A nested repository is in the way. Move it aside and try again.")?;
+            if entry.file_type()?.is_dir() {
+                pending.push(child);
+            } else if !listed.contains(&composed(&child)) {
+                count += 1;
+                if extra.len() < 100 {
+                    extra.push(child);
+                }
+            }
+        }
+    }
+    if count > 0 {
+        return Err(arbor_app::operations::CheckoutObstruction {
+            repo: repo.clone(),
+            action,
+            count,
+            paths: extra,
+        }
+        .into());
+    }
+    Ok(())
+}
+
 pub(super) fn vacant(repo: &Checkout, path: &RepoPath) -> Result<bool> {
     match entry_identity(repo, path) {
         Ok(id) => Ok(id.is_none()),

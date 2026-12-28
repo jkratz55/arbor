@@ -405,8 +405,8 @@ impl GitWrite for Runner {
 
 /// Safe while untracked files are unknown. Everything else could overwrite
 /// one, or relies on a clean checkout that was never established.
-fn leaves_files_alone(action: &Action) -> bool {
-    use arbor_app::operations::Transfer;
+fn leaves_files_alone(action: &Action, operation: Operation) -> bool {
+    use arbor_app::operations::{Integration, Transfer};
     match action {
         Action::CommitIndex { .. }
         | Action::Commit { .. }
@@ -426,6 +426,10 @@ fn leaves_files_alone(action: &Action) -> bool {
         | Action::Track {
             checkout: false, ..
         } => true,
+        // Only the conflicted path, whose stages and bytes are checked.
+        Action::Resolve(..) | Action::ResolveFile(..) => true,
+        // Commits the index. A rebase goes on to replay other commits.
+        Action::Integrate(Integration::Continue) => operation != Operation::Rebase,
         Action::Transfer(plan) => plan.kind != Transfer::Pull,
         _ => false,
     }
@@ -493,7 +497,7 @@ impl Transaction<'_> {
             "Approval expired. Review again."
         );
         ensure!(
-            !s.status.untracked_unknown || leaves_files_alone(&self.plan.action),
+            !s.status.untracked_unknown || leaves_files_alone(&self.plan.action, s.operation),
             "{}",
             arbor_domain::Status::UNTRACKED_UNKNOWN
         );

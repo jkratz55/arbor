@@ -195,7 +195,15 @@ impl Panel {
                         .filter(|c| c.side == side && c.code != b'?')
                         .count()
                 };
-                let unknown = changes.iter().filter(|c| c.code == b'?').count();
+                let unknown = if data.status.untracked_unknown {
+                    "unknown".to_owned()
+                } else {
+                    changes
+                        .iter()
+                        .filter(|c| c.code == b'?')
+                        .count()
+                        .to_string()
+                };
                 let label = if tip.is_some() && tip == link.index.as_ref() {
                     "Matches index"
                 } else if tip.is_some() {

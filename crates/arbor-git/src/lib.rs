@@ -726,6 +726,12 @@ impl Runner {
                 self.version(&cancel).await?;
                 Ok(Answer::Inspected(Arc::new(repo)))
             }
+            Query::Rescan(repo) => {
+                self.untracked.forget(&repo);
+                Ok(Answer::Status(Arc::new(
+                    self.snapshot(repo, &cancel).await?,
+                )))
+            }
             Query::Status(repo) => Ok(Answer::Status(Arc::new(
                 self.snapshot(repo, &cancel).await?,
             ))),

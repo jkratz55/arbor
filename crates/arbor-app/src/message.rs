@@ -73,8 +73,39 @@ impl Record {
     }
 }
 
+/// Git ends a paused message with its list of conflicted paths as comments.
+/// Remove only that block, whatever the comment mark. Other lines that start
+/// with the mark, such as Markdown headings, belong to the author.
+pub fn prepared_text(prepared: &str) -> String {
+    let lines = prepared.trim_end().split('\n').collect::<Vec<_>>();
+    let mut end = lines.len();
+    let heading = lines.iter().enumerate().rev().find_map(|(i, line)| {
+        let mark = line.strip_suffix(" Conflicts:")?;
+        let plain = |c: char| c.is_alphanumeric() || c.is_whitespace();
+        (!mark.is_empty() && !mark.contains(plain)).then_some((i, mark))
+    });
+    if let Some((i, mark)) = heading
+        && i + 1 < lines.len()
+        && lines[i + 1..]
+            .iter()
+            .all(|line| line.strip_prefix(mark).is_some_and(|l| l.starts_with('\t')))
+    {
+        end = i;
+        let cut = format!("{mark} ------------------------ >8 ------------------------");
+        if let Some(start) = lines[..i].iter().rposition(|line| **line == cut)
+            && lines[start..i].iter().all(|line| line.starts_with(mark))
+        {
+            end = start;
+        }
+    }
+    format!("{}\n", lines[..end].join("\n").trim_end())
+}
+
 fn prepared_matches(saved: &str, prepared: &str) -> bool {
     let saved = saved.trim_end();
+    if !saved.is_empty() && prepared_text(prepared).trim_end() == saved {
+        return true;
+    }
     !saved.is_empty()
         && prepared.trim_end().strip_prefix(saved).is_some_and(|tail| {
             tail.is_empty()
@@ -109,6 +140,32 @@ mod tests {
         assert!(check(b"topic/main").is_none());
         assert!(rewrite_branch_issue(Some(&Head::Detached(tip.clone()))).is_some());
         assert!(rewrite_branch_issue(Some(&Head::Unborn(b"topic".to_vec()))).is_some());
+    }
+
+    #[test]
+    fn only_the_conflict_list_is_removed_from_a_prepared_message() {
+        let body = "Merge topic\n\n## Notes\n#12 tracks this  \nlast line";
+        let cut = "------------------------ >8 ------------------------";
+        for prepared in [
+            format!("{body}\n"),
+            format!("{body}\n\n# Conflicts:\n#\tone\n#\ttwo three\n"),
+            format!("{body}\n\n; Conflicts:\n;\tone\n"),
+            format!(
+                "{body}\n\n# {cut}\n# Do not modify or remove the line above.\n#\n# Conflicts:\n#\tone\n"
+            ),
+        ] {
+            assert_eq!(prepared_text(&prepared), format!("{body}\n"), "{prepared}");
+            assert!(prepared_matches(body, &prepared));
+        }
+        // The author wrote these.
+        for kept in [
+            "Fix\n\n# Conflicts:\nexplained here",
+            "Fix\n\nConflicts:\n\tone",
+            "Fix\n\n# Conflicts:",
+        ] {
+            assert_eq!(prepared_text(kept), format!("{kept}\n"));
+        }
+        assert_eq!(prepared_text("\n# Conflicts:\n#\tone\n").trim(), "");
     }
 
     #[test]

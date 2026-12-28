@@ -37,10 +37,11 @@ pub fn inspect_patch(patch: &Patch) {
 }
 pub(super) fn comparison_panel(patch: &Patch) -> Retained<NSAlert> {
     let panel = NSAlert::new(mt());
-    panel.setMessageText(&ns(&format!(
-        "Compare    +{}   −{}",
-        patch.added, patch.deleted
-    )));
+    panel.setMessageText(&ns(&if patch.limitation.is_some() {
+        "Compare    Limited preview".to_owned()
+    } else {
+        format!("Compare    +{}   −{}", patch.added, patch.deleted)
+    }));
     if let arbor_domain::patch::Comparison::Commit { target, parent } = &patch.comparison {
         panel.setInformativeText(&ns(&format!(
             "{} → {}",
@@ -239,6 +240,8 @@ pub struct Resolver {
     /// Check again after a failed read instead of giving up the draft.
     recheck: Option<std::time::Instant>,
     failures: u8,
+    /// The instructions a recheck temporarily replaced.
+    paused_status: Option<Retained<NSString>>,
 }
 impl Resolver {
     /// Edits elsewhere in the checkout cannot affect this conflict. Compare
@@ -505,6 +508,9 @@ impl Window {
         if let Some(r) = &mut self.resolver {
             r.failures = 0;
             r.recheck = None;
+            if let Some(text) = r.paused_status.take() {
+                r.controls.status.setStringValue(&text);
+            }
             if r.data != data || !r.still_applies(&s) {
                 r.outdated()
             } else if r.s != s {
@@ -545,6 +551,7 @@ impl Window {
             stale: false,
             recheck: None,
             failures: 0,
+            paused_status: None,
         };
         r.render(None);
         self.window.makeFirstResponder(Some(&r.controls.result));
@@ -809,7 +816,13 @@ impl Window {
         };
         if r.failures > 3 {
             r.outdated();
+            r.controls.status.setStringValue(ns_string!(
+                "Arbor could not check this conflict. Save your draft separately or reload."
+            ));
         } else if !r.stale {
+            if r.paused_status.is_none() {
+                r.paused_status = Some(r.controls.status.stringValue());
+            }
             let delay = std::time::Duration::from_secs(if write { 0 } else { 2 });
             r.recheck = Some(std::time::Instant::now() + delay);
             r.controls.status.setStringValue(ns_string!(

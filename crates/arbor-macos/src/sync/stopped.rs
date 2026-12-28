@@ -1,7 +1,7 @@
 //! Only used when Git has not started a push. Once it may have run,
 //! verification belongs to the original record in Activity.
 use super::*;
-use arbor_app::operations::{PushReason, PushStop};
+use arbor_app::operations::{PushReason, PushStop, TrackingProblem};
 use arbor_domain::Oid;
 
 fn explanation(s: &Snapshot, stop: &PushStop) -> (&'static str, String) {
@@ -168,10 +168,10 @@ impl Window {
             .setStringValue(ns_string!("Check a local tracking branch."));
         let name = arbor_domain::display_bytes(stale.branch.as_bytes());
         let choice = ask(
-            if stale.stopped_fetch {
-                "Fetch stopped · Nothing changed"
-            } else {
-                "This remote branch is already tracked"
+            match stale.problem {
+                TrackingProblem::StoppedFetch => "Fetch stopped · Nothing changed",
+                TrackingProblem::SameName => "This remote branch is already tracked",
+                TrackingProblem::Overlaps(_) => "Another tracking branch is in the way",
             },
             &format!(
                 "{stale}\n\nArbor first contacts {} to confirm that {name} is gone. It keeps the old commit in View → Recovery for 30 days. The server is not changed.",

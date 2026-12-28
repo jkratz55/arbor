@@ -1,8 +1,8 @@
 use super::*;
 use crate::setup::endpoint;
 use arbor_app::operations::{
-    PushReason, PushStop, RemotePlan, ReplacementReview, StaleTracking, Transfer, TransferCommit,
-    replacement_issue,
+    PushReason, PushStop, RemotePlan, ReplacementReview, StaleTracking, TrackingProblem, Transfer,
+    TransferCommit, replacement_issue,
 };
 
 fn mapping(remote: &str) -> String {
@@ -217,17 +217,33 @@ impl Runner {
         if kind == Transfer::Push && previous.is_none() {
             return Err(stopped(PushReason::MissingTracking).into());
         }
-        if kind == Transfer::Publish
-            && let Some(tip) = &previous
-        {
-            return Err(StaleTracking {
-                repo: s.repo.clone(),
-                remote: remote.to_owned(),
-                branch: target,
-                tip: tip.clone(),
-                stopped_fetch: false,
+        if kind == Transfer::Publish {
+            let prefix = format!("refs/remotes/{remote}/");
+            let inside =
+                |a: &str, b: &str| a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'));
+            for r in &s.refs {
+                let Some(name) = std::str::from_utf8(&r.name)
+                    .ok()
+                    .and_then(|name| name.strip_prefix(&prefix))
+                else {
+                    continue;
+                };
+                let problem = if name == target {
+                    TrackingProblem::SameName
+                } else if inside(name, &target) || inside(&target, name) {
+                    TrackingProblem::Overlaps(target.clone())
+                } else {
+                    continue;
+                };
+                return Err(StaleTracking {
+                    repo: s.repo.clone(),
+                    remote: remote.to_owned(),
+                    branch: name.to_owned(),
+                    tip: r.tip.clone(),
+                    problem,
+                }
+                .into());
             }
-            .into());
         }
         ensure!(
             previous.is_none() == (kind == Transfer::Publish),
@@ -376,7 +392,7 @@ impl Transaction<'_> {
                 remote: p.remote.clone(),
                 branch: branch.to_owned(),
                 tip: reference.tip.clone(),
-                stopped_fetch: true,
+                problem: TrackingProblem::StoppedFetch,
             }
             .into(),
             _ => error,

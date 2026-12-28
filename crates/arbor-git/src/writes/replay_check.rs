@@ -12,14 +12,29 @@ fn message_check(text: &[u8]) -> [u8; 32] {
     *blake3::hash(text.strip_suffix(b"\n").unwrap_or(text)).as_bytes()
 }
 
-fn paused_stamp(s: &Snapshot, approved: &Snapshot) -> Result<[u8; 32]> {
+/// The second value includes the device number, as earlier builds saved it.
+/// That number changes when a drive reconnects, so never store it again.
+fn paused_stamps(s: &Snapshot, approved: &Snapshot) -> Result<[[u8; 32]; 2]> {
+    let device = s
+        .repo
+        .git_dir
+        .canonical
+        .join("rebase-merge")
+        .symlink_metadata()?
+        .dev()
+        .to_le_bytes();
+    Ok([
+        paused_stamp(s, approved, &[])?,
+        paused_stamp(s, approved, &device)?,
+    ])
+}
+
+fn paused_stamp(s: &Snapshot, approved: &Snapshot, device: &[u8]) -> Result<[u8; 32]> {
     let dir = s.repo.git_dir.canonical.join("rebase-merge");
     let metadata = dir.symlink_metadata()?;
     ensure!(metadata.is_dir(), "Unsupported rebase metadata directory.");
     let mut digest = blake3::Hasher::new();
-    digest
-        .update(&metadata.dev().to_le_bytes())
-        .update(&metadata.ino().to_le_bytes());
+    digest.update(device).update(&metadata.ino().to_le_bytes());
     let tip = s
         .status
         .head
@@ -125,7 +140,7 @@ impl Transaction<'_> {
     }
 
     pub(super) fn pause_replay(&mut self, mut replay: Replay, s: &Snapshot) -> Result<()> {
-        replay.state = ReplayState::Paused(paused_stamp(s, &self.plan.expected)?);
+        replay.state = ReplayState::Paused(paused_stamps(s, &self.plan.expected)?[0]);
         self.store.save_replay(&s.repo, &replay)?;
         self.replay = Some(replay);
         Ok(())
@@ -136,8 +151,11 @@ impl Transaction<'_> {
         let Some(mut plan) = self.store.pending_replay(&s.repo)? else {
             return Ok(None);
         };
-        let matches =
-            paused_stamp(s, s).is_ok_and(|stamp| plan.state == ReplayState::Paused(stamp));
+        let matches = paused_stamps(s, s).is_ok_and(|stamps| {
+            stamps
+                .into_iter()
+                .any(|stamp| plan.state == ReplayState::Paused(stamp))
+        });
         if !matches && step == &Integration::Abort {
             // Allow Git's normal abort of an externally edited rebase. Do not
             // attribute the outcome to a plan that no longer matches.
