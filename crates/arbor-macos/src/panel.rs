@@ -23,7 +23,8 @@ pub enum Mode {
     Paths(FilePicker),
     Trace(arbor_domain::history::TracePage, Vec<Oid>),
     Journal(ActivityLog, bool),
-    Replay(Series),
+    /// With what is known about the remotes, if there are any.
+    Replay(Series, Option<arbor_app::operations::RemoteEvidence>),
     Results(arbor_app::replay::Replay, bool),
     Modules {
         parent: Arc<Snapshot>,
@@ -486,7 +487,7 @@ impl Panel {
     }
 }
 fn series_ids(p: &Panel) -> Vec<(arbor_domain::Oid, arbor_domain::rebase::Verb)> {
-    let Mode::Replay(series) = &p.mode else {
+    let Mode::Replay(series, _) = &p.mode else {
         unreachable!()
     };
     let step = |s: &arbor_domain::rebase::Step| (s.id.clone(), s.verb);
@@ -934,7 +935,7 @@ impl Window {
                 self.capture("rebase");
                 self.command(MOVE_DOWN);
                 let p = self.panel.as_mut().unwrap();
-                let Mode::Replay(series) = &mut p.mode else {
+                let Mode::Replay(series, _) = &mut p.mode else {
                     unreachable!()
                 };
                 assert_eq!(series.original[0], series.steps[1].id);

@@ -1943,7 +1943,7 @@ impl Window {
             Answer::BranchReview(s, review) => self.branch_inspector(s, review),
             Answer::TagReview(s, review) => self.tag_inspector(s, *review),
             Answer::RemoteList(s, rows, others) => self.remote_editor(s, rows, &others),
-            Answer::Series(s, mut series) if self.probe && self.ticks == 460 => {
+            Answer::Series(s, mut series, _) if self.probe && self.ticks == 460 => {
                 assert_eq!(s.status.head.as_ref().unwrap().label(), "demo/plan");
                 assert_eq!(series.steps.len(), 4);
                 series.steps[1].verb = arbor_domain::rebase::Verb::Fixup;
@@ -1957,7 +1957,7 @@ impl Window {
                         arbor_app::operations::Action::Rebase(series),
                     )))
             }
-            Answer::Series(s, series) => self.rebase_editor(s, series),
+            Answer::Series(s, series, evidence) => self.rebase_editor(s, series, evidence),
             Answer::Audit(notices) => {
                 if !notices.is_empty() {
                     self.work.audit = notices;
@@ -2193,7 +2193,7 @@ impl Window {
             Answer::DraftPolicy(enabled, updated) => self.got_drafts(enabled, updated),
             Answer::Privacy(rows) => self.got_privacy(rows),
             Answer::Settings(s, rows) => self.got_settings(s, rows),
-            Answer::Amend(s, msg, patch) => self.edit_amend(s, msg, patch),
+            Answer::Amend(s, msg, patch, evidence) => self.edit_amend(s, msg, patch, evidence),
             Answer::ReviewDraft(_) => unreachable!("handled independently of the current view"),
             Answer::Remotes(s, kind, names) => self.remote_choices(s, kind, names),
             Answer::InspectedRemote(s, p, review) => self.approve_replace(s, p, review),

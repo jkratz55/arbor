@@ -493,9 +493,10 @@ impl Runner {
             }
             Query::Series(s, id) => {
                 let series = self.series(&s, &id, &cancel).await?;
-                self.rewrite_evidence(&s, &series.original[0], &cancel)
+                let evidence = self
+                    .rewrite_evidence(&s, &series.original[0], &cancel)
                     .await?;
-                Ok(Answer::Series(s, series))
+                Ok(Answer::Series(s, series, evidence))
             }
             Query::TestRemote(s, entry, push) => {
                 let url = self.transport_url(&s, &entry.name, push, &cancel).await?;
@@ -602,6 +603,7 @@ impl Runner {
                     .as_ref()
                     .and_then(arbor_domain::Head::oid)
                     .context("Make a commit first.")?;
+                let evidence = self.rewrite_evidence(&s, id, &cancel).await?;
                 let message = String::from_utf8(
                     self.read(
                         &s.repo.root.canonical,
@@ -619,7 +621,7 @@ impl Runner {
                 let patch = self
                     .patch(&s.repo, arbor_domain::patch::Comparison::Staged, &cancel)
                     .await?;
-                Ok(Answer::Amend(s, message, Arc::new(patch)))
+                Ok(Answer::Amend(s, message, Arc::new(patch), evidence))
             }
             Query::Remotes(s, kind) => {
                 verify(&s.repo)?;

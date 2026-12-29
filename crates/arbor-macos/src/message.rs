@@ -4,7 +4,7 @@ use super::*;
 use arbor_app::{
     Slot,
     message::{Record, Request, Target},
-    operations::{Action, Integration, Plan},
+    operations::{Action, Integration, Plan, RemoteEvidence},
 };
 use arbor_domain::{Oid, patch::Patch};
 use std::{
@@ -13,8 +13,15 @@ use std::{
 };
 
 enum Purpose {
-    Amend { original: String, patch: Arc<Patch> },
-    Merge { incoming: Oid },
+    Amend {
+        original: String,
+        patch: Arc<Patch>,
+        /// What is known about the remotes, if there are any.
+        evidence: Option<RemoteEvidence>,
+    },
+    Merge {
+        incoming: Oid,
+    },
     Continue,
 }
 
@@ -35,17 +42,28 @@ struct Sheet {
     result: Rc<Cell<Option<isize>>>,
 }
 
+/// A paragraph to add below others. Empty if there is nowhere the commits
+/// could have gone.
+pub(super) fn remote_notice(evidence: Option<&RemoteEvidence>) -> String {
+    evidence.map_or_else(String::new, |v| {
+        format!("\n\n{}", v.notice(std::time::SystemTime::now()))
+    })
+}
+
 impl Edit {
     fn show(&mut self, window: &NSWindow) {
         let rec = self.record.as_ref().unwrap();
         let panel = NSAlert::new(mt());
         let branch = arbor_domain::display_bytes(&rec.target.branch);
         let (title, info) = match &self.purpose {
-            Purpose::Amend { original, .. } => (
+            Purpose::Amend {
+                original, evidence, ..
+            } => (
                 format!("Amend {} on {branch}", rec.target.tip.short()),
                 format!(
-                    "Current message · {}\nAll staged changes will be included. The original author will be preserved.",
-                    original.lines().next().unwrap_or("")
+                    "Current message · {}\nAll staged changes will be included. The original author will be preserved.{}",
+                    original.lines().next().unwrap_or(""),
+                    remote_notice(evidence.as_ref())
                 ),
             ),
             Purpose::Merge { incoming } => (
@@ -135,7 +153,13 @@ impl Edit {
 }
 
 impl Window {
-    pub(super) fn edit_amend(&mut self, s: Arc<Snapshot>, original: String, patch: Arc<Patch>) {
+    pub(super) fn edit_amend(
+        &mut self,
+        s: Arc<Snapshot>,
+        original: String,
+        patch: Arc<Patch>,
+        evidence: Option<RemoteEvidence>,
+    ) {
         if !self.allowed(AMEND) || self.snapshot.as_ref() != Some(&s) {
             return;
         }
@@ -150,7 +174,15 @@ impl Window {
         if !patch.raw.is_empty() {
             inspect_patch(&patch)
         }
-        self.open_message(s, Purpose::Amend { original, patch }, None);
+        self.open_message(
+            s,
+            Purpose::Amend {
+                original,
+                patch,
+                evidence,
+            },
+            None,
+        );
     }
 
     pub(super) fn edit_merge(&mut self, s: Arc<Snapshot>, incoming: Oid) {
@@ -413,12 +445,15 @@ impl Window {
             return;
         }
         match edit.purpose {
-            Purpose::Amend { patch, .. } => {
+            Purpose::Amend {
+                patch, evidence, ..
+            } => {
+                let notice = remote_notice(evidence.as_ref());
                 let id = edit.record.as_ref().unwrap().target.tip.full();
                 let alert = resolve::confirmation(
                     "Replace this local commit?",
                     &format!(
-                        "Outgoing commit {id}\nAll staged changes will be included. History will change. Publication checks use local information. A recovery ref is visible to Git and mirror pushes."
+                        "Outgoing commit {id}\nAll staged changes will be included. History will change. A recovery ref is visible to Git and mirror pushes.{notice}"
                     ),
                     &edit.value,
                     "Amend",
@@ -426,6 +461,8 @@ impl Window {
                 setup::cancel_default(&alert);
                 #[cfg(debug_assertions)]
                 if self.probe && fixture() {
+                    let info = alert.informativeText().to_string();
+                    assert!(info.contains("Remote information may be old."));
                     assert!(matches!(self.ticks, 1224 | 1226));
                     if self.ticks == 1224 {
                         self.check_open_panel(&alert, "amend-review", 0, "Cancel")

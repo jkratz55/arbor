@@ -296,7 +296,7 @@ impl Window {
         | Answer::ChangeReview(s, _)
         | Answer::MergeReview(s, _)
         | Answer::InspectedRemote(s, ..)
-        | Answer::Series(s, _)
+        | Answer::Series(s, ..)
         | Answer::Amend(s, ..)
         | Answer::Remotes(s, ..)
         | Answer::Prepared(s, _)) = &answer

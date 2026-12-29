@@ -188,21 +188,14 @@ impl Transaction<'_> {
             .find(|r| r.original_position == 1)
             .context("Missing initial commit.")?;
         self.check_publication(&first.source).await?;
+        const CHANGED: &str = "Publication evidence changed while the rebase was paused.";
         ensure!(
-            s.features.shallow.is_none()
-                && self
-                    .read(&[
-                        "for-each-ref",
-                        "--contains",
-                        first.source.full(),
-                        "--format=%(refname)",
-                        "refs/remotes",
-                        "refs/tags"
-                    ])
-                    .await?
-                    .is_empty(),
-            "Publication evidence changed while the rebase was paused. Check tags and remote branches before continuing."
+            s.features.shallow.is_none(),
+            "{CHANGED} The repository is shallow now."
         );
+        if let Some(reason) = self.git.published(s, &first.source, &self.token).await? {
+            bail!("{CHANGED} {reason}")
+        }
         let lines = |name: &str| -> Result<Vec<String>> {
             let text = fs::read_to_string(dir.join(name))?;
             Ok(text

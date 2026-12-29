@@ -686,3 +686,98 @@ git update-ref HEAD "$new" "$old"
         }
     }
 }
+
+/// Before this, Plan Rebase was offered after such a Pull but always refused.
+#[tokio::test]
+async fn unpublished_commits_are_replayed_without_an_upstream_and_after_it_diverged() {
+    use arbor_app::{Answer, GitRead, Query};
+    for diverged in [false, true] {
+        let f = Fixture::new("sha1");
+        f.write("base", "base\n");
+        f.git(&["add", "."]);
+        f.git(&["commit", "-m", "base"]);
+        f.git(&["switch", "-c", "theirs"]);
+        f.git(&["commit", "--allow-empty", "-m", "theirs"]);
+        let server = f.home().join("server.git");
+        let url = server.to_str().unwrap();
+        f.git(&["init", "--bare", url]);
+        f.git(&["remote", "add", "origin", url]);
+        f.git(&["push", "origin", "theirs"]);
+        f.git(&["switch", "-c", "topic", "main"]);
+        for name in ["one", "two"] {
+            f.write(name, name);
+            f.git(&["add", "."]);
+            f.git(&["commit", "-m", name]);
+        }
+        if diverged {
+            f.git(&["branch", "--set-upstream-to=origin/theirs"]);
+        }
+        let binary = env!("CARGO_BIN_EXE_arbor").into();
+        let git = Runner::isolated(f.home()).unwrap().with_editor(binary);
+        let db = Arc::new(Database::open(&f.home().join("store")).unwrap());
+        let repo = Arc::new(inspect(&f.root).unwrap());
+        let cancel = Cancellation::default();
+        let s = Arc::new(git.snapshot(repo.clone(), &cancel).await.unwrap());
+        assert_eq!(s.status.divergence, diverged.then_some((2, 1)));
+        let theirs = f.git(&["rev-parse", "origin/theirs"]);
+        let target = arbor_domain::Oid::parse(theirs.trim_ascii()).unwrap();
+        let query = Query::Series(s.clone(), target);
+        let Answer::Series(_, mut series, evidence) =
+            git.read(query, cancel.clone()).await.unwrap()
+        else {
+            panic!("Missing series")
+        };
+        assert_eq!(evidence.unwrap().doubt, None);
+        series.steps.swap(0, 1);
+        let plan = Plan::new(s, Action::Rebase(series));
+        assert!(git.execute(plan, db).await.unwrap().verified);
+        assert_eq!(
+            f.git(&["log", "--format=%s", "origin/theirs.."]),
+            b"one\ntwo\n"
+        );
+        assert_eq!(f.git(&["rev-parse", "HEAD~2"]), theirs);
+        let after = git.snapshot(repo, &cancel).await.unwrap();
+        assert_eq!(after.status.divergence, diverged.then_some((2, 0)));
+    }
+}
+
+/// Every place that shows a commit was published counts during a pause too.
+#[tokio::test]
+async fn continue_stops_if_scheduled_maintenance_finds_the_commits_on_a_remote() {
+    use arbor_app::operations::Integration;
+    let f = Fixture::new("sha1");
+    f.write("file", "base\n");
+    f.git(&["add", "."]);
+    f.git(&["commit", "-m", "base"]);
+    f.git(&["switch", "-c", "topic"]);
+    f.write("file", "topic\n");
+    f.git(&["commit", "-am", "topic"]);
+    f.git(&["switch", "main"]);
+    f.write("file", "main\n");
+    f.git(&["commit", "-am", "main"]);
+    f.git(&["switch", "topic"]);
+    let binary = env!("CARGO_BIN_EXE_arbor").into();
+    let git = Runner::isolated(f.home()).unwrap().with_editor(binary);
+    let db = Arc::new(Database::open(&f.home().join("store")).unwrap());
+    let repo = Arc::new(inspect(&f.root).unwrap());
+    let cancel = Cancellation::default();
+    let state = async || Arc::new(git.snapshot(repo.clone(), &cancel).await.unwrap());
+    let s = state().await;
+    let main = f.git(&["rev-parse", "main"]);
+    let main = arbor_domain::Oid::parse(main.trim_ascii()).unwrap();
+    let series = git.series(&s, &main, &cancel).await.unwrap();
+    let plan = Plan::new(s, Action::Rebase(series));
+    git.execute(plan, db.clone()).await.unwrap();
+    f.write("file", "both\n");
+    f.git(&["add", "."]);
+    let copy = "refs/prefetch/remotes/origin/topic";
+    f.git(&["update-ref", copy, "topic"]);
+    let resume = async || {
+        let plan = Plan::new(state().await, Action::Integrate(Integration::Continue));
+        git.execute(plan, db.clone()).await
+    };
+    let error = resume().await.unwrap_err().to_string();
+    assert!(error.contains("Publication evidence changed"), "{error}");
+    f.git(&["update-ref", "-d", copy]);
+    assert!(resume().await.unwrap().verified);
+}

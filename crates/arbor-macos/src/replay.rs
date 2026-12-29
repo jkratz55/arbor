@@ -1,5 +1,5 @@
 use super::*;
-use arbor_app::operations::Action;
+use arbor_app::operations::{Action, RemoteEvidence};
 use arbor_domain::{
     Head, display_bytes,
     rebase::{Series, Verb},
@@ -28,7 +28,12 @@ impl Window {
                 .request(Query::Series(s.clone(), r.tip.clone()))
         }
     }
-    pub fn rebase_editor(&mut self, s: Arc<Snapshot>, series: Series) {
+    pub fn rebase_editor(
+        &mut self,
+        s: Arc<Snapshot>,
+        series: Series,
+        evidence: Option<RemoteEvidence>,
+    ) {
         if self.snapshot.as_ref() != Some(&s) || self.session.pending(arbor_app::Slot::Write) {
             return;
         }
@@ -45,7 +50,7 @@ impl Window {
         );
         let mut p = Panel::mount(
             &self.canvas(),
-            Mode::Replay(series),
+            Mode::Replay(series, evidence),
             &title,
             &summary,
             &[
@@ -72,7 +77,7 @@ impl Window {
             self.rescan();
             return;
         }
-        let Mode::Replay(series) = &mut p.mode else {
+        let Mode::Replay(series, evidence) = &mut p.mode else {
             return;
         };
         let mut i = p.selected as usize;
@@ -189,10 +194,11 @@ impl Window {
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
+                let notice = message::remote_notice(evidence.as_ref());
                 if confirm_text(
                     "Rewrite this branch?",
                     &format!(
-                        "New base {}\nArbor checks publication evidence again. The original tip is protected for 30 days. Mirror pushes may export the recovery ref. No remote will be updated.",
+                        "New base {}\nArbor checks publication evidence again. The original tip is protected for 30 days. Mirror pushes may export the recovery ref. No remote will be updated.{notice}",
                         series.target.full()
                     ),
                     &steps,
@@ -229,7 +235,7 @@ fn edited(series: &Series) -> bool {
 impl Window {
     /// True unless the user wants to keep working on an edited plan.
     pub(super) fn leaves_plan(&self) -> bool {
-        let Some(Mode::Replay(series)) = self.panel.as_ref().map(|p| &p.mode) else {
+        let Some(Mode::Replay(series, _)) = self.panel.as_ref().map(|p| &p.mode) else {
             return true;
         };
         self.probe
@@ -246,7 +252,7 @@ impl Panel {
     pub fn rebuild_plan(&mut self, i: usize) {
         // The footer below follows the edit. An older one no longer applies.
         self.note = None;
-        let Mode::Replay(series) = &self.mode else {
+        let Mode::Replay(series, _) = &self.mode else {
             return;
         };
         self.list.rows(
@@ -266,7 +272,7 @@ impl Panel {
         self.selected = -2
     }
     pub fn replay_selection(&mut self, i: usize) {
-        let Mode::Replay(series) = &self.mode else {
+        let Mode::Replay(series, _) = &self.mode else {
             return;
         };
         let valid = series.validate();

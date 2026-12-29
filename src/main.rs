@@ -175,6 +175,9 @@ fn desktop() {
                 f.git(&["commit", "-m", branch]);
             }
             f.git(&["switch", "-c", "fix/retry-cap", "main"]);
+            // The branch has no upstream. Nothing was fetched from here yet.
+            let url = "https://host.invalid/project.git";
+            f.git(&["remote", "add", "origin", url]);
             f.write("README.md", "Retry service with a cap\n");
             f.git(&[
                 "commit",

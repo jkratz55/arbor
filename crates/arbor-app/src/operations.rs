@@ -819,6 +819,96 @@ pub fn rewrite_branch_issue(head: Option<&arbor_domain::Head>) -> Option<&'stati
     .then_some("This branch is protected.")
 }
 
+/// A sign that commits were published, although no known remote branch or tag
+/// contains them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Doubt {
+    /// Settings say which branch on which remote this one follows, but it has
+    /// no tracking branch. The remote is unnamed if it is only an address.
+    Follows {
+        branch: String,
+        remote: Option<String>,
+    },
+    /// A fetch would store a remote branch under this branch's own name.
+    Stored,
+    /// A tracking branch contained the commits before it moved elsewhere.
+    Replaced(Option<String>),
+    /// A fetch found the commits on a remote without moving its tracking branch.
+    Listed,
+    /// Earlier positions of the tracking branches could not be read.
+    Unknown,
+}
+/// What this copy knows about the remotes when none of their branches or tags
+/// contains the commits about to be rewritten.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteEvidence {
+    pub doubt: Option<Doubt>,
+    /// End of the last fetch that read branches of a configured remote.
+    pub fetched: Option<std::time::SystemTime>,
+    /// That fetch read one branch of several.
+    pub one_branch: bool,
+    pub several_remotes: bool,
+    /// Some remote has branches that are not visible here.
+    pub untracked: bool,
+}
+impl RemoteEvidence {
+    pub fn notice(&self, now: std::time::SystemTime) -> String {
+        const HOUR: u64 = 60 * 60;
+        // A time in the future says nothing about the age.
+        let age = self
+            .fetched
+            .and_then(|at| now.duration_since(at).ok())
+            .map(|age| age.as_secs());
+        let plural = |n: u64, unit| format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" });
+        let mut last = match age {
+            None => "Arbor cannot tell when this copy was last fetched.".to_owned(),
+            Some(s) => format!(
+                "The last fetch was {}.",
+                match s {
+                    0..60 => "just now".to_owned(),
+                    60..HOUR => plural(s / 60, "minute"),
+                    HOUR..172_800 => plural(s / HOUR, "hour"),
+                    _ => plural(s / (24 * HOUR), "day"),
+                }
+            ),
+        };
+        if age.is_some() {
+            last.push_str(match (self.one_branch, self.several_remotes) {
+                (true, _) => " It listed only one branch.",
+                (_, true) => " It may not have covered every remote.",
+                _ => "",
+            });
+        }
+        if let Some(doubt) = &self.doubt {
+            let reason = match doubt {
+                Doubt::Follows { branch, remote } => format!(
+                    "This branch follows {branch} on {}, but has no tracking branch here. These commits may already have been published.",
+                    remote.as_deref().unwrap_or("another repository")
+                ),
+                Doubt::Stored => "A fetch setting stores remote branches under this branch’s name. These commits may already have been published.".to_owned(),
+                Doubt::Replaced(name) => format!(
+                    "{} contained these commits before it was replaced, so others may already have them.",
+                    name.as_deref().unwrap_or("A remote branch")
+                ),
+                Doubt::Listed => "A recent fetch listed these commits on a remote, so others may already have them.".to_owned(),
+                Doubt::Unknown => "Arbor could not check whether a remote branch contained these commits before.".to_owned(),
+            };
+            return format!("{reason} {last}");
+        }
+        if self.untracked {
+            return format!(
+                "This copy does not track every remote branch, so these commits may have been published without a sign of it here. {last}"
+            );
+        }
+        if !self.several_remotes && !self.one_branch && age.is_some_and(|s| s < HOUR) {
+            return format!("No known remote branch or tag contains these commits. {last}");
+        }
+        format!(
+            "Remote information may be old. {last} Fetch first if these commits may have been pushed from elsewhere."
+        )
+    }
+}
+
 /// Local prerequisites only. The verified remote default and exact current
 /// object ID are separate, online checks for this one operation.
 pub fn replacement_issue(s: &arbor_domain::Snapshot) -> Option<&'static str> {
@@ -1053,6 +1143,84 @@ impl ReferenceEdit {
             Self::RemoteSet(..) => "Edit fetch URL",
             Self::RemotePush(..) => "Edit push URL",
             Self::RemoteRemove(..) => "Remove remote",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn the_notice_warns_when_remote_information_may_be_old() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000_000);
+        let known = |age: Option<u64>| RemoteEvidence {
+            doubt: None,
+            fetched: age.map(|s| now - Duration::from_secs(s)),
+            one_branch: false,
+            several_remotes: false,
+            untracked: false,
+        };
+        let warns =
+            |e: &RemoteEvidence| e.notice(now).starts_with("Remote information may be old.");
+        for (age, text) in [
+            (0, "just now"),
+            (60, "1 minute ago"),
+            (3599, "59 minutes ago"),
+            (3600, "1 hour ago"),
+            (172_799, "47 hours ago"),
+            (172_800, "2 days ago"),
+        ] {
+            let evidence = known(Some(age));
+            assert!(evidence.notice(now).contains(&format!("was {text}.")));
+            assert_eq!(warns(&evidence), age >= 3600);
+        }
+        assert!(warns(&known(None)));
+        // One recent fetch says nothing about the other remotes.
+        let several = RemoteEvidence {
+            several_remotes: true,
+            ..known(Some(0))
+        };
+        assert!(warns(&several) && several.notice(now).contains("every remote"));
+        let ahead_of_clock = RemoteEvidence {
+            fetched: Some(now + Duration::from_secs(5)),
+            ..known(None)
+        };
+        assert!(ahead_of_clock.notice(now).contains("cannot tell"));
+        let partial = RemoteEvidence {
+            one_branch: true,
+            ..known(Some(0))
+        };
+        assert!(warns(&partial) && partial.notice(now).contains("only one branch"));
+        // However recent the fetch, these never say that all is well.
+        let unseen = RemoteEvidence {
+            untracked: true,
+            ..known(Some(0))
+        };
+        assert!(unseen.notice(now).contains("does not track every"));
+        for (doubt, text) in [
+            (Doubt::Stored, "may already have been published"),
+            (Doubt::Replaced(None), "A remote branch contained"),
+            (Doubt::Listed, "listed these commits on a remote"),
+            (Doubt::Unknown, "could not check"),
+            (
+                Doubt::Replaced(Some("origin/topic".into())),
+                "origin/topic contained",
+            ),
+            (
+                Doubt::Follows {
+                    branch: "topic".into(),
+                    remote: None,
+                },
+                "follows topic on another repository",
+            ),
+        ] {
+            let evidence = RemoteEvidence {
+                doubt: Some(doubt),
+                ..known(Some(0))
+            };
+            assert!(evidence.notice(now).contains(text));
         }
     }
 }

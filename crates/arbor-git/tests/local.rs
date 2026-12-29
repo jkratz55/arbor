@@ -2258,7 +2258,7 @@ async fn planner_preserves_message_bodies_blocks_published_ranges_and_scrubs_ref
         .unwrap()
         .tip
         .clone();
-    let Answer::Series(_, series) = t
+    let Answer::Series(_, series, _) = t
         .git
         .read(
             Query::Series(s.clone(), target.clone()),
@@ -8137,6 +8137,8 @@ async fn history_follows_replacements_but_write_reviews_use_recorded_objects_and
         f.write("data", "published\n");
         f.git(&["add", "data"]);
         f.git(&["commit", "-m", "recorded"]);
+        // Amend is not offered on a protected branch.
+        f.git(&["switch", "-c", "topic"]);
         f.write("data", "private\n");
         f.git(&["add", "data"]);
         let t = Test::new(f);
@@ -8203,7 +8205,7 @@ async fn history_follows_replacements_but_write_reviews_use_recorded_objects_and
                 patch.text()
             );
         }
-        let Answer::Amend(_, message, patch) = read(Query::Amend(state.clone())).await.unwrap()
+        let Answer::Amend(_, message, patch, _) = read(Query::Amend(state.clone())).await.unwrap()
         else {
             panic!()
         };
@@ -14280,4 +14282,359 @@ async fn abort_works_after_a_submodule_was_moved_or_filled_during_the_pause() {
     let r = t.execute(Action::Integrate(Integration::Abort)).await;
     assert!(r.unwrap().verified);
     assert!(t.f.root.join("lib/.git").exists());
+}
+
+/// A repository whose `main` is on a server, on a new branch with two commits.
+fn unpublished_topic() -> (Fixture, String) {
+    let f = plain(&[("file", "base\n")]);
+    let url = f.home().join("server.git").to_str().unwrap().to_owned();
+    f.git(&["init", "--bare", "-b", "main", &url]);
+    f.git(&["remote", "add", "origin", &url]);
+    f.git(&["push", "origin", "main"]);
+    f.git(&["switch", "--no-track", "-c", "topic"]);
+    for name in ["one", "two"] {
+        f.write(name, name);
+        f.git(&["add", name]);
+        f.git(&["commit", "-m", name]);
+    }
+    (f, url)
+}
+
+async fn rewrite_evidence(
+    t: &Test,
+) -> Result<Option<arbor_app::operations::RemoteEvidence>, String> {
+    use arbor_app::{Answer, GitRead, Query};
+    let s = t.snapshot().await;
+    let base = arbor_domain::Oid::parse(t.f.git(&["rev-parse", "main"]).trim_ascii()).unwrap();
+    let read = |q| t.git.read(q, Cancellation::default());
+    let amend = match read(Query::Amend(s.clone())).await {
+        Ok(Answer::Amend(.., evidence)) => Ok(evidence),
+        Ok(_) => panic!("Wrong answer"),
+        Err(e) => Err(e.to_string()),
+    };
+    let rebase = match read(Query::Series(s, base)).await {
+        Ok(Answer::Series(.., evidence)) => Ok(evidence),
+        Ok(_) => panic!("Wrong answer"),
+        Err(e) => Err(e.to_string()),
+    };
+    assert_eq!(amend, rebase);
+    amend
+}
+
+#[tokio::test]
+async fn commits_unknown_to_every_remote_can_be_rewritten_without_an_upstream() {
+    let (f, _) = unpublished_topic();
+    let t = Test::new(f);
+    // Neither a push nor an empty list shows when the remote was last read.
+    let list = t.f.root.join(".git/FETCH_HEAD");
+    fs::write(&list, "").unwrap();
+    let evidence = rewrite_evidence(&t).await.unwrap().unwrap();
+    assert_eq!(evidence.fetched, None);
+    assert!(evidence.doubt.is_none() && !evidence.several_remotes && !evidence.untracked);
+    t.f.git(&["fetch", "origin"]);
+    let evidence = rewrite_evidence(&t).await.unwrap().unwrap();
+    let written = fs::metadata(&list).unwrap().modified().unwrap();
+    assert_eq!(evidence.fetched, Some(written));
+    assert!(!evidence.one_branch);
+
+    let r = t
+        .execute(Action::Amend {
+            reviewed: staged(&t.git, &t.repo).await,
+            message: "Amended".into(),
+        })
+        .await
+        .unwrap();
+    assert!(r.verified);
+}
+
+#[tokio::test]
+async fn commits_that_a_remote_is_known_to_have_are_never_rewritten() {
+    use arbor_app::operations::Doubt;
+    let (f, url) = unpublished_topic();
+    f.git(&["push", "-u", "origin", "topic"]);
+    let t = Test::new(f);
+    let tip = String::from_utf8(t.f.git(&["rev-parse", "HEAD"])).unwrap();
+    let tip = tip.trim().to_owned();
+    let refused = async |t: &Test| {
+        let error = rewrite_evidence(t).await.unwrap_err();
+        assert!(error.contains("tag or remote"), "{error}");
+        let amend = Action::Amend {
+            reviewed: staged(&t.git, &t.repo).await,
+            message: "Amended".into(),
+        };
+        t.execute(amend).await.unwrap_err();
+        assert_eq!(t.f.git(&["rev-parse", "HEAD"]).trim_ascii(), tip.as_bytes());
+    };
+    refused(&t).await;
+    // The upstream does not have to be the branch that contains them.
+    t.f.git(&["branch", "--unset-upstream"]);
+    refused(&t).await;
+    t.f.git(&["branch", "--set-upstream-to=origin/main"]);
+    refused(&t).await;
+
+    // Only the settings still say that the branch was published.
+    t.f.git(&["branch", "--set-upstream-to=origin/topic"]);
+    t.f.git(&["update-ref", "-d", "refs/remotes/origin/topic"]);
+    let evidence = rewrite_evidence(&t).await.unwrap().unwrap();
+    let follows = Doubt::Follows {
+        branch: "topic".into(),
+        remote: Some("origin".into()),
+    };
+    assert_eq!(evidence.doubt, Some(follows));
+
+    // Scheduled maintenance and custom mappings store branches elsewhere.
+    t.f.git(&["update-ref", "refs/prefetch/remotes/origin/topic", &tip]);
+    refused(&t).await;
+    t.f.git(&["update-ref", "-d", "refs/prefetch/remotes/origin/topic"]);
+    t.f.git(&["update-ref", "refs/review/origin/7", &tip]);
+    assert!(rewrite_evidence(&t).await.is_ok());
+    let mapping = "+refs/pull/*/head:refs/review/origin/*";
+    t.f.git(&["config", "--add", "remote.origin.fetch", mapping]);
+    refused(&t).await;
+    t.f.git(&["update-ref", "-d", "refs/review/origin/7"]);
+    t.f.git(&[
+        "config",
+        "--add",
+        "remote.origin.fetch",
+        "^refs/heads/private",
+    ]);
+    t.f.git(&["remote", "add", "backup", &url]);
+    let evidence = rewrite_evidence(&t).await.unwrap().unwrap();
+    assert!(evidence.several_remotes);
+}
+
+/// The settings that these commands leave behind say too little for a tracking
+/// branch, so Arbor must not claim that nothing was published.
+#[tokio::test]
+async fn branches_without_a_visible_remote_copy_are_not_called_unpublished() {
+    use arbor_app::operations::Doubt;
+    let (f, url) = unpublished_topic();
+    // As in a clone made with --single-branch.
+    let only_main = "+refs/heads/main:refs/remotes/origin/main";
+    f.git(&["config", "remote.origin.fetch", only_main]);
+    let t = Test::new(f);
+    t.f.git(&["fetch", "origin"]);
+    let evidence = async || rewrite_evidence(&t).await.unwrap().unwrap();
+    assert!(evidence().await.untracked && evidence().await.doubt.is_none());
+    t.f.git(&["push", "-u", "origin", "topic"]);
+    t.f.git(&["update-ref", "-d", "refs/remotes/origin/topic"]);
+    let follows = |branch: &str, remote: Option<&str>| {
+        Some(Doubt::Follows {
+            branch: branch.into(),
+            remote: remote.map(Into::into),
+        })
+    };
+    assert_eq!(evidence().await.doubt, follows("topic", Some("origin")));
+    // A clone made with --bare has no mapping at all.
+    t.f.git(&["config", "--unset-all", "remote.origin.fetch"]);
+    assert!(evidence().await.untracked);
+
+    // As after checking out somebody's pull request. Never show an address,
+    // since it can contain a password.
+    let usual = "+refs/heads/*:refs/remotes/origin/*";
+    t.f.git(&["config", "remote.origin.fetch", usual]);
+    t.f.git(&[
+        "config",
+        "branch.topic.remote",
+        "https://a:b@host.invalid/x",
+    ]);
+    t.f.git(&["config", "branch.topic.merge", "refs/pull/7/head"]);
+    assert_eq!(evidence().await.doubt, follows("refs/pull/7/head", None));
+    // A local branch is no sign of a push, even if it was deleted.
+    t.f.git(&["config", "branch.topic.remote", "."]);
+    t.f.git(&["config", "branch.topic.merge", "refs/heads/parent"]);
+    assert_eq!(evidence().await.doubt, None);
+    t.f.git(&["config", "--remove-section", "branch.topic"]);
+
+    // These mappings make a fetched branch look like a local one. They used to
+    // block every branch, since each contains its own commits.
+    for (mapping, own) in [
+        ("+refs/heads/*:refs/heads/*", true),
+        ("+refs/*:refs/*", true),
+        ("+refs/pull/*/head:refs/heads/pr-*", false),
+    ] {
+        t.f.git(&["remote", "add", "backup", &url]);
+        t.f.git(&["config", "remote.backup.fetch", mapping]);
+        let expected = own.then_some(Doubt::Stored);
+        assert_eq!(evidence().await.doubt, expected, "{mapping}");
+        t.f.git(&["remote", "remove", "backup"]);
+    }
+}
+
+#[tokio::test]
+async fn fetched_commits_and_replaced_tracking_branches_count_as_evidence() {
+    use arbor_app::operations::Doubt;
+    let (f, url) = unpublished_topic();
+    f.git(&["push", "origin", "topic:refs/pull/7/head"]);
+    let t = Test::new(f);
+    // Only FETCH_HEAD knows this one.
+    t.f.git(&["fetch", "origin", "refs/pull/7/head"]);
+    let error = rewrite_evidence(&t).await.unwrap_err();
+    assert!(error.contains("last fetch found this commit"), "{error}");
+    // The branches of this repository are not evidence, and this fetch says
+    // nothing about the remote.
+    t.f.git(&["fetch", ".", "topic:copy"]);
+    let evidence = async || rewrite_evidence(&t).await.unwrap().unwrap();
+    assert!(evidence().await.fetched.is_none());
+    t.f.git(&["push", "origin", "main:other"]);
+    t.f.git(&["fetch", "origin", "main"]);
+    assert!(evidence().await.one_branch);
+    t.f.git(&["fetch", "origin"]);
+    assert!(evidence().await.fetched.is_some() && !evidence().await.one_branch);
+
+    // After this the server no longer has them, but others may.
+    t.f.git(&["push", "origin", "topic"]);
+    t.f.git(&["fetch", "origin"]);
+    assert!(rewrite_evidence(&t).await.is_err());
+    t.f.git(&["push", "-f", &url, "main:topic"]);
+    t.f.git(&["fetch", "origin"]);
+    let replaced = Some(Doubt::Replaced(Some("origin/topic".into())));
+    assert_eq!(evidence().await.doubt, replaced);
+    // A push updates the tracking branch, but not the list of the last fetch.
+    t.f.git(&["push", "origin", "topic"]);
+    t.f.git(&["fetch", "origin"]);
+    t.f.git(&["push", "-f", "origin", "main:topic"]);
+    assert_eq!(evidence().await.doubt, replaced);
+}
+
+/// A fork's `main` has the same name as the branch tracked from the origin.
+#[tokio::test]
+async fn commits_fetched_from_a_fork_are_not_rewritten() {
+    let (f, _) = unpublished_topic();
+    let fork = f.home().join("fork.git").to_str().unwrap().to_owned();
+    f.git(&["init", "--bare", "-b", "main", &fork]);
+    f.git(&["push", &fork, "topic:main", "topic:patch-1"]);
+    f.git(&["push", "origin", "main:feature/patch-1"]);
+    let t = Test::new(f);
+    let refused = async || {
+        let error = rewrite_evidence(&t).await.unwrap_err();
+        assert!(error.contains("last fetch found this commit"), "{error}");
+    };
+    for branch in ["main", "patch-1"] {
+        t.f.git(&["fetch", &fork, branch]);
+        refused().await;
+    }
+    // Another worktree can have fetched it.
+    let side = t.f.home().join("side");
+    let side = side.to_str().unwrap();
+    t.f.git(&["worktree", "add", "--detach", side, "main"]);
+    t.f.git(&["fetch", "origin"]);
+    assert!(rewrite_evidence(&t).await.is_ok());
+    t.f.git(&["-C", side, "fetch", &fork, "main"]);
+    refused().await;
+    // These are this repository.
+    let root = t.f.root.to_str().unwrap();
+    for own in [
+        root,
+        side,
+        &format!("{root}/.git"),
+        &format!("file://{root}"),
+    ] {
+        t.f.git(&["-C", side, "fetch", own, "topic"]);
+        assert!(rewrite_evidence(&t).await.is_ok(), "{own}");
+    }
+}
+
+#[tokio::test]
+async fn evidence_does_not_depend_on_names_places_or_clocks() {
+    use arbor_app::operations::Doubt;
+    let (f, url) = unpublished_topic();
+    f.git(&["push", "origin", "main:topic", "topic:me/other"]);
+    f.git(&["push", "-f", &url, "main:me/other"]);
+    f.git(&["fetch", "origin"]);
+    let t = Test::new(f);
+    let evidence = async || rewrite_evidence(&t).await.unwrap().unwrap();
+    let other = Some(Doubt::Replaced(Some("origin/me/other".into())));
+    assert_eq!(evidence().await.doubt, other);
+
+    // Git keeps settings for an address after a partial fetch from it. It can
+    // contain a password.
+    let secret = "https://name:secret@host.invalid/x";
+    t.f.git(&["config", &format!("remote.{secret}.promisor"), "true"]);
+    t.f.git(&["update-ref", "-d", "refs/remotes/origin/me/other"]);
+    t.f.git(&["config", "branch.topic.remote", secret]);
+    t.f.git(&["config", "branch.topic.merge", "refs/heads/topic"]);
+    let found = evidence().await;
+    let follows = Doubt::Follows {
+        branch: "topic".into(),
+        remote: None,
+    };
+    assert_eq!(found.doubt, Some(follows));
+    assert!(!found.several_remotes && !found.untracked);
+    t.f.git(&["config", "--remove-section", "branch.topic"]);
+
+    // This mapping stores its refs beside all others.
+    let mapping = "+refs/pull/*/head:refs/pr-*";
+    t.f.git(&["config", "--add", "remote.origin.fetch", mapping]);
+    t.f.git(&["update-ref", "refs/pr-7", "topic"]);
+    let error = rewrite_evidence(&t).await.unwrap_err();
+    assert!(error.contains("refs/pr-7"), "{error}");
+    t.f.git(&["update-ref", "-d", "refs/pr-7"]);
+    assert!(rewrite_evidence(&t).await.is_ok());
+
+    // The clock of the computer that added to them was years behind.
+    let later =
+        t.f.command()
+            .args(["commit-tree", "topic^{tree}", "-p", "topic", "-m", "Later"])
+            .env("GIT_COMMITTER_DATE", "2001-01-01T00:00:00Z")
+            .output()
+            .unwrap();
+    let later = String::from_utf8(later.stdout).unwrap();
+    t.f.git(&["update-ref", "refs/remotes/origin/later", later.trim()]);
+    let error = rewrite_evidence(&t).await.unwrap_err();
+    assert!(error.contains("refs/remotes/origin/later"), "{error}");
+}
+
+/// A clone writes no reflog for its tracking branches.
+#[tokio::test]
+async fn a_forced_push_after_a_clone_is_noticed() {
+    use arbor_app::operations::Doubt;
+    let (f, url) = unpublished_topic();
+    f.git(&["push", "origin", "topic"]);
+    let copy = f.home().join("copy");
+    f.git(&["clone", &url, copy.to_str().unwrap()]);
+    fs::rename(&f.root, f.home().join("first")).unwrap();
+    fs::rename(&copy, &f.root).unwrap();
+    f.git(&["config", "user.name", "Test"]);
+    f.git(&["config", "user.email", "test@example.invalid"]);
+    f.git(&["switch", "topic"]);
+    let t = Test::new(f);
+    assert!(rewrite_evidence(&t).await.is_err());
+    for forced in ["main", "main^{tree}"] {
+        let tip = if forced == "main" {
+            "main".to_owned()
+        } else {
+            let id =
+                t.f.git(&["commit-tree", forced, "-p", "main", "-m", "Again"]);
+            String::from_utf8(id).unwrap().trim().to_owned()
+        };
+        t.f.git(&["push", "-f", &url, &format!("{tip}:refs/heads/topic")]);
+        t.f.git(&["fetch", "origin"]);
+        let evidence = rewrite_evidence(&t).await.unwrap().unwrap();
+        let replaced = Doubt::Replaced(Some("origin/topic".into()));
+        assert_eq!(evidence.doubt, Some(replaced));
+    }
+    // Git follows such a link. Arbor says that it does not know.
+    let logs = t.f.root.join(".git/logs/refs/remotes/origin");
+    let moved = t.f.home().join("logs");
+    fs::rename(&logs, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &logs).unwrap();
+    let evidence = rewrite_evidence(&t).await.unwrap().unwrap();
+    assert_eq!(evidence.doubt, Some(Doubt::Unknown));
+}
+
+/// A fetch from an address does not move the tracking branch.
+#[tokio::test]
+async fn commits_fetched_by_address_raise_a_doubt() {
+    use arbor_app::operations::Doubt;
+    let (f, url) = unpublished_topic();
+    f.git(&["push", "origin", "main:topic"]);
+    // Newer versions of Git also update the tracking branch after a push to
+    // the address of a remote. Use another spelling, as from another copy.
+    f.git(&["push", &format!("file://{url}"), "topic"]);
+    let t = Test::new(f);
+    assert_eq!(rewrite_evidence(&t).await.unwrap().unwrap().doubt, None);
+    t.f.git(&["fetch", &url, "topic", "main"]);
+    let evidence = rewrite_evidence(&t).await.unwrap().unwrap();
+    assert_eq!(evidence.doubt, Some(Doubt::Listed));
 }

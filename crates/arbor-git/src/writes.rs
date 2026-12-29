@@ -1215,6 +1215,7 @@ mod integration;
 mod inventory;
 mod modules;
 mod objects;
+mod published;
 mod rebase;
 mod rebase_paths;
 mod recovery;

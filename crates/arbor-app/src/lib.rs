@@ -355,7 +355,12 @@ pub enum Answer {
         operations::RemotePlan,
         operations::ReplacementReview,
     ),
-    Series(Arc<Snapshot>, arbor_domain::rebase::Series),
+    /// With what is known about the remotes, if there are any.
+    Series(
+        Arc<Snapshot>,
+        arbor_domain::rebase::Series,
+        Option<operations::RemoteEvidence>,
+    ),
     /// With the names of remotes that Arbor cannot manage.
     RemoteList(Arc<Snapshot>, Vec<operations::Remote>, Vec<String>),
     OpenFile(Arc<Checkout>, arbor_domain::Change, PathBuf, PathBuf),
@@ -365,7 +370,13 @@ pub enum Answer {
     Message(String, String),
     CommitInfo(arbor_domain::history::CommitInfo),
     Settings(Arc<Snapshot>, Vec<Setting>),
-    Amend(Arc<Snapshot>, String, Arc<Patch>),
+    /// With what is known about the remotes, if there are any.
+    Amend(
+        Arc<Snapshot>,
+        String,
+        Arc<Patch>,
+        Option<operations::RemoteEvidence>,
+    ),
     Remotes(Arc<Snapshot>, operations::Transfer, Vec<String>),
     Prepared(Arc<Snapshot>, operations::RemotePlan),
     Preview(Arc<Patch>),
