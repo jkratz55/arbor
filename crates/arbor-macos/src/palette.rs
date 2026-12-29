@@ -8,7 +8,7 @@ use objc2::{Message, runtime::Sel};
 pub const HELP: isize = 187;
 pub const SHORTCUTS: isize = 188;
 const UP: isize = 189;
-const DOWN: isize = 190;
+pub(super) const DOWN: isize = 190;
 
 struct Entry {
     tag: isize,
@@ -45,6 +45,14 @@ fn shortcut(item: &NSMenuItem) -> String {
         _ => return result + &key.to_uppercase(),
     });
     result
+}
+
+#[derive(PartialEq)]
+pub(super) struct Typed {
+    text: Retained<NSString>,
+    range: Option<NSRange>,
+    command: Option<isize>,
+    subject: Option<Subject>,
 }
 
 fn entries() -> Vec<Entry> {
@@ -138,6 +146,15 @@ pub struct Palette {
     previous: Option<Retained<NSView>>,
     selection: Option<NSRange>,
     shown: Option<isize>,
+    /// Set after a refresh, until the diff or commits for it have loaded.
+    settling: Option<Subject>,
+}
+
+/// What file and commit commands apply to.
+#[derive(Clone, PartialEq)]
+pub(super) enum Subject {
+    Files(Vec<(arbor_domain::Side, arbor_domain::RepoPath)>),
+    Commits(Vec<arbor_domain::Oid>),
 }
 
 impl Palette {
@@ -220,6 +237,40 @@ impl Palette {
         self.field.setAccessibilityHelp(Some(&ns(message)));
     }
 
+    #[cfg(debug_assertions)]
+    pub(super) fn issue(&self, tag: isize) -> Option<&'static str> {
+        let entry = self.items.iter().find(|entry| entry.tag == tag);
+        entry.unwrap().issue
+    }
+    /// The search, the place in it and the chosen command.
+    pub(super) fn typed(&self, window: &Window) -> Typed {
+        Typed {
+            subject: self.settling.clone().or_else(|| window.subject()),
+            text: self.field.stringValue(),
+            range: self
+                .field
+                .currentEditor()
+                .map(|editor| editor.selectedRange()),
+            command: self.selected().map(|entry| entry.tag),
+        }
+    }
+    pub(super) fn resume(&mut self, typed: Typed) {
+        self.field.setStringValue(&typed.text);
+        if let (Some(editor), Some(range)) = (self.field.currentEditor(), typed.range) {
+            editor.setSelectedRange(range);
+        }
+        self.update(0);
+        let row = self
+            .matches
+            .iter()
+            .position(|&i| Some(self.items[i].tag) == typed.command);
+        if let Some(row) = row {
+            self.list.select(row);
+            self.update(0);
+        }
+        self.settling = typed.subject;
+    }
+
     fn restore(&self, window: &NSWindow) {
         self.view.removeFromSuperview();
         if let Some(view) = self.previous.as_deref()
@@ -237,7 +288,50 @@ impl Palette {
 }
 
 impl Window {
+    fn subject(&self) -> Option<Subject> {
+        let table = &self.files.as_ref()?.table;
+        let rows = navigation::selected_rows(table);
+        Some(if self.work.history {
+            let commit = |row: usize| {
+                let index = *self.work.filtered.get(row)?;
+                Some(self.work.history_data.get(index)?.id.clone())
+            };
+            Subject::Commits(rows.into_iter().filter_map(commit).collect())
+        } else {
+            let change = |row: usize| {
+                let change = self.work.rows.get(row)?.as_ref()?;
+                Some((change.side, change.path.clone()))
+            };
+            Subject::Files(rows.into_iter().filter_map(change).collect())
+        })
+    }
+    /// A refresh closed and opened the palette before its diff or commits were
+    /// there. Look at the commands once more, unless they would now apply to
+    /// something else.
+    fn settle_palette(&mut self) {
+        let waits = [Slot::Status, Slot::Detail, Slot::History, Slot::Write];
+        if self.palette.as_ref().is_none_or(|p| p.settling.is_none())
+            || self.snapshot.is_none()
+            || waits.into_iter().any(|slot| self.session.pending(slot))
+            || self.composing()
+        {
+            return;
+        }
+        let palette = self.palette.as_mut().unwrap();
+        let subject = palette.settling.take();
+        if subject != self.subject() {
+            return;
+        }
+        let typed = self.palette.as_ref().map(|palette| palette.typed(self));
+        self.dismiss();
+        self.open_palette();
+        if let (Some(typed), Some(palette)) = (typed, &mut self.palette) {
+            palette.resume(typed);
+            palette.settling = None;
+        }
+    }
     pub fn palette_tick(&mut self) -> bool {
+        self.settle_palette();
         if let Some(p) = &mut self.palette {
             p.update(0);
             true
@@ -394,6 +488,7 @@ impl Window {
             previous,
             selection,
             shown: None,
+            settling: None,
         };
         p.update(0);
         self.palette = Some(p);

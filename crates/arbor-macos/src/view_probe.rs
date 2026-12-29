@@ -13,6 +13,8 @@ impl Headless {
     fn new(git: impl GitRead + GitWrite, store: impl Store, repo: Arc<Checkout>) -> Self {
         NSApplication::sharedApplication(mt())
             .setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+        // The palette lists what the menus hold.
+        menus(&NSApplication::sharedApplication(mt()));
         let service = Service::new(git, store).unwrap();
         let mut w = Window::new(service.session(1), true);
         w.checkout = Some(repo);
@@ -220,6 +222,54 @@ pub fn run(
     assert!(row.origin.y >= clip.origin.y);
     assert!(row.origin.y + row.size.height <= clip.origin.y + clip.size.height);
 
+    // A clicked branch stays under the pointer, whatever is chosen next.
+    let sidebar = |h: &Headless| h.w.work.refs.as_ref().unwrap().table.clone();
+    let refs = sidebar(&h);
+    refs.scrollPoint(NSPoint::new(0., 900.));
+    let top = refs.visibleRect().origin.y;
+    let row = refs.rowAtPoint(NSPoint::new(20., top + 60.));
+    refs.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(row as usize), false);
+    h.settle();
+    assert!(matches!(h.w.work.scope, Scope::Named(_)));
+    assert_eq!(sidebar(&h).selectedRow(), row);
+    for command in [None, Some(CHANGES), Some(HISTORY), Some(ALL), Some(BACK)] {
+        if let Some(command) = command {
+            h.w.command(command);
+            h.settle();
+        }
+        let now = sidebar(&h).visibleRect().origin.y;
+        assert!((now - top).abs() < 1., "{command:?}: {top} became {now}");
+    }
+
+    // The keyboard stays there, so that arrow keys reach the next branch.
+    let refs = sidebar(&h);
+    h.w.window.makeFirstResponder(Some(&refs));
+    h.w.open_scope(Scope::Current, state(&h));
+    h.settle();
+    assert!(matches!(h.w.active_pane(), Some(focus::Pane::Refs)));
+
+    // A refresh that ends leaves a half-typed command and its choice alone.
+    h.w.command(CHANGES);
+    h.settle();
+    let summary = h.w.work.compose.subject.clone().unwrap();
+    h.w.window.makeFirstResponder(Some(&summary));
+    touch("ninth", true);
+    h.w.refresh();
+    h.w.command(PALETTE);
+    let typed = |h: &Headless| h.w.palette.as_ref().unwrap().typed(&h.w);
+    let field = h.w.window.firstResponder().unwrap();
+    let field = field.downcast::<NSTextView>().unwrap();
+    // SAFETY: the shared field editor on the main thread.
+    unsafe { field.insertText_replacementRange(ns_string!("re"), NSRange::new(0, 0)) };
+    h.w.palette_tick();
+    h.w.palette_action(DOWN);
+    let before = typed(&h);
+    assert!(h.w.session.pending(Slot::Status));
+    h.until("status", |w| !w.session.pending(Slot::Status));
+    assert!(typed(&h) == before && h.w.active_pane().is_none());
+    h.w.command(PALETTE);
+    assert!(matches!(h.w.active_pane(), Some(focus::Pane::Summary(..))));
+
     // Back leaves a commit that is gone, or is still being located.
     let subject = |h: &Headless| h.w.history_target().map(|c| c.subject.clone());
     for step in ["drop side", "commit"] {
@@ -292,6 +342,15 @@ pub fn run(
     };
     assert!(x(&body, 0) > x(&body, 6));
     body.setString(ns_string!(""));
+    let text = "+\tשלום // A\u{202e}\n0123456789012345678901234567890123456789012345\tB\n";
+    let panel = resolve::code_confirmation("Stage", "", text, "Stage");
+    let scroll = panel.accessoryView().unwrap().subviews().objectAtIndex(0);
+    let code = scroll.downcast::<NSScrollView>().unwrap().documentView();
+    let code = code.unwrap().downcast::<NSTextView>().unwrap();
+    let at = |c: char| text.encode_utf16().position(|v| v == c as u16).unwrap();
+    assert!(x(&code, at('+')) < x(&code, at('A')));
+    assert!(code.string().to_string().contains("A⇄"));
+    assert!(x(&code, at('B')) > x(&code, at('5')) + 100.);
 
     // Review keeps its file, and a large selection does not block the window.
     touch("many", true);
@@ -335,6 +394,116 @@ pub fn run(
     assert_eq!(place(&h), before);
     h.w.command(CHANGES);
     h.settle();
+
+    // After a refresh the open palette offers what the same file or commit
+    // allows, once its diff or page is there.
+    let issue = |h: &Headless, tag: isize| h.w.palette.as_ref().unwrap().issue(tag);
+    let settled = |h: &mut Headless| {
+        h.until("palette", |w| {
+            w.palette_tick();
+            ![Slot::Status, Slot::Detail, Slot::History]
+                .into_iter()
+                .any(|slot| w.session.pending(slot))
+        });
+        h.w.palette_tick();
+    };
+    touch("unstage", true);
+    h.refresh();
+    h.select("long.txt");
+    h.w.command(PALETTE);
+    assert!(issue(&h, FILE).is_none());
+    touch("tenth", true);
+    h.w.refresh();
+    settled(&mut h);
+    assert!(issue(&h, FILE).is_none(), "{:?}", issue(&h, FILE));
+    h.w.command(PALETTE);
+    h.w.command(ALL);
+    h.settle();
+    h.w.files.as_ref().unwrap().select(5);
+    h.settle();
+    h.w.command(PALETTE);
+    assert!(issue(&h, BRANCH).is_none());
+    touch("commit", true);
+    h.w.refresh();
+    settled(&mut h);
+    assert!(issue(&h, BRANCH).is_none(), "{:?}", issue(&h, BRANCH));
+    h.w.command(PALETTE);
+    h.w.command(CHANGES);
+    h.settle();
+
+    // A branch chosen while Git writes waits. The composer stays, and the last
+    // line still names what runs.
+    h.select("another");
+    h.w.command(FILE);
+    assert!(h.w.session.pending(Slot::Write));
+    let running = h.w.status.stringValue().to_string();
+    let refs = sidebar(&h);
+    let other = refs.selectedRow().max(3) + 1;
+    refs.selectRowIndexes_byExtendingSelection(
+        &NSIndexSet::indexSetWithIndex(other as usize),
+        false,
+    );
+    let filter = h.w.work.filter.clone().unwrap();
+    filter.setStringValue(ns_string!("l"));
+    h.w.selection_changed();
+    assert!(!h.w.work.history && h.w.work.query == "l");
+    assert_eq!(h.w.status.stringValue().to_string(), running);
+    // The sidebar never marks a branch other than the one on screen.
+    assert_eq!(refs.selectedRow(), h.w.work.last_ref);
+    filter.setStringValue(ns_string!(""));
+    h.until("write", |w| {
+        !w.session.pending(Slot::Write) && !w.session.pending(Slot::Status)
+    });
+    h.w.command(CHANGES);
+    h.settle();
+    touch("unstage", true);
+    h.refresh();
+
+    // Reading goes on while Git writes, and what was typed or chosen stays.
+    let chosen = |h: &Headless| {
+        let list = &h.w.files.as_ref().unwrap().table;
+        let row = h.w.work.rows.get(list.selectedRow() as usize);
+        row.and_then(|row| row.as_ref().map(|c| c.path.display()))
+    };
+    let written = |h: &mut Headless| {
+        h.until("write", |w| {
+            !w.session.pending(Slot::Write) && !w.session.pending(Slot::Status)
+        });
+        h.settle();
+    };
+    for late in [false, true] {
+        h.select("another");
+        h.w.command(FILE);
+        assert!(h.w.session.pending(Slot::Write));
+        if late {
+            h.until("write", |w| !w.session.pending(Slot::Write));
+        }
+        let list = h.w.files.as_ref().unwrap();
+        let row = h.w.work.rows.iter().position(|row| {
+            let row = row.as_ref();
+            row.is_some_and(|c| c.path.display() == "long.txt")
+        });
+        list.select(row.unwrap());
+        written(&mut h);
+        assert_eq!(chosen(&h).as_deref(), Some("long.txt"), "late: {late}");
+        touch("unstage", true);
+        h.refresh();
+        h.select("another");
+        h.w.command(FILE);
+        if late {
+            h.until("write", |w| !w.session.pending(Slot::Write));
+        }
+        let filter = h.w.work.filter.clone().unwrap();
+        filter.setStringValue(ns_string!("long"));
+        written(&mut h);
+        let filter = h.w.work.filter.clone().unwrap();
+        assert_eq!(filter.stringValue().to_string(), "long", "late: {late}");
+        assert_eq!(h.w.work.query, "long");
+        filter.setStringValue(ns_string!(""));
+        h.settle();
+        touch("unstage", true);
+        h.refresh();
+    }
 
     // A lookup that finishes during a refresh waits for it.
     h.w.refresh();

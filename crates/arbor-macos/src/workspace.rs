@@ -19,6 +19,8 @@ pub const ALL: isize = 15;
 pub struct Workspace {
     pub(super) message: Option<message::Edit>,
     pub(super) merge_record: Option<arbor_app::message::Record>,
+    /// A reviewed message that no draft holds, until its commits change.
+    pub(super) unsent: Option<(arbor_app::message::Target, String)>,
     pub(super) drafts: arbor_app::drafts::Drafts,
     pub(super) leave: Option<drafts::Leave>,
     pub committed: Option<Oid>,
@@ -77,6 +79,10 @@ pub struct Workspace {
     pub inspector: Option<Inspector>,
     pub hide_remote_labels: bool,
     pub query: String,
+    /// The list on screen was the read-only preview of a slow refresh.
+    pub(super) previewed: bool,
+    /// What the filter field held when it was last read.
+    pub(super) sampled: String,
     pub history_data: Vec<Commit>,
     pub cursor: usize,
     pub search_at: Option<std::time::Instant>,
@@ -114,6 +120,15 @@ fn search(
     place(parent, &filter, frame, mask);
     filter
 }
+impl Workspace {
+    /// Choosing a scope goes to its newest commit, not to one that is missing
+    /// or still being located.
+    pub fn forget_commit(&mut self) {
+        self.selected_commit = None;
+        self.unavailable_commit = None;
+        self.restore_history = None;
+    }
+}
 impl Window {
     pub fn workspace_command(&mut self, tag: isize) {
         let Some(s) = self.snapshot.clone() else {
@@ -130,7 +145,7 @@ impl Window {
                 self.work.review = tag == REVIEW;
                 if tag == ALL {
                     self.work.scope = Scope::All;
-                    self.work.selected_commit = None;
+                    self.work.forget_commit();
                 }
                 self.work.query.clear();
                 self.show_changes(s);
@@ -150,9 +165,19 @@ impl Window {
     /// keyboard focus to the place in a long list, survives if they still
     /// show the same thing.
     pub fn show_changes(&mut self, s: Arc<Snapshot>) {
+        // A refresh can end while someone types a command. Open the palette
+        // again, with what each command can do now.
+        let typed = self.palette.as_ref().map(|palette| palette.typed(self));
+        self.dismiss();
         let kept = self.kept_view();
         self.rebuild_view(s);
         self.restore_view(kept);
+        if let Some(typed) = typed {
+            self.open_palette();
+            if let Some(palette) = &mut self.palette {
+                palette.resume(typed);
+            }
+        }
     }
     fn rebuild_view(&mut self, s: Arc<Snapshot>) {
         self.dismiss();
@@ -502,6 +527,7 @@ impl Window {
             commit.setBezelColor(None);
         }
         filter.setStringValue(&ns(&self.work.query));
+        self.work.sampled.clone_from(&self.work.query);
         self.work.filter = Some(filter);
         let (info, secondary) = inspector_layout.unwrap_or_else(|| (secondary.clone(), secondary));
         let dw = secondary.bounds().size.width;
@@ -808,7 +834,17 @@ impl Window {
             }
         }
     }
+    /// While Git writes, this line belongs to that operation. Nothing else
+    /// says that it is still running.
+    pub(super) fn tell(&self, text: &NSString) {
+        if !self.session.pending(Slot::Write) {
+            self.status.setStringValue(text);
+        }
+    }
     pub fn status_summary(&self) {
+        if self.session.pending(Slot::Write) {
+            return;
+        }
         if self
             .snapshot
             .as_ref()
@@ -990,7 +1026,7 @@ impl Window {
                 .iter()
                 .filter(|c| c.side == Side::Staged)
                 .count();
-            self.status.setStringValue(&ns(&format!("{visible} visible paths    ·    {hidden} hidden    ·    {staged} staged in total    ·    Review includes every staged change.")));
+            self.tell(&ns(&format!("{visible} visible paths    ·    {hidden} hidden    ·    {staged} staged in total    ·    Review includes every staged change.")));
         } else if !self.work.review {
             self.status_summary()
         }
@@ -1061,7 +1097,7 @@ impl Window {
                 .unwrap()
                 .setStringValue(ns_string!("Check the search filter"));
             text_lines(self.detail.as_ref().unwrap(), message);
-            self.status.setStringValue(&ns(message));
+            self.tell(&ns(message));
             return;
         }
         if let Some(s) = &self.snapshot {
@@ -1120,8 +1156,7 @@ impl Window {
             };
             if !finished && need_more && progress {
                 self.work.restore_history = Some(target);
-                self.status
-                    .setStringValue(&ns(&format!("Locating commit…    {next} inspected")));
+                self.tell(&ns(&format!("Locating commit…    {next} inspected")));
                 self.load_history();
                 return;
             }
@@ -1151,7 +1186,7 @@ impl Window {
             }
         }
         if !self.work.query.is_empty() {
-            self.status.setStringValue(&ns(&format!(
+            self.tell(&ns(&format!(
                 "{} {}    ·    {} {} inspected    ·    {}",
                 self.work.history_data.len(),
                 if self.work.history_data.len() == 1 {
@@ -1470,10 +1505,8 @@ impl Window {
     pub fn selection_changed(&mut self) {
         // A completed write retires the old snapshot before Git delivers its
         // successor. Queued table events must not issue reads for the old view.
-        if self.snapshot.is_none()
-            || self.stale_banner.is_some()
-            || self.session.pending(Slot::Write)
-        {
+        // Until then reading goes on, also during a long fetch.
+        if self.snapshot.is_none() || self.stale_banner.is_some() {
             return;
         }
         if let (Some(a), Some(b)) = (&self.detail, &self.work.other)
@@ -1562,7 +1595,21 @@ impl Window {
                 });
             }
         }
-        if let Some(refs) = &self.work.refs {
+        // Another scope builds the whole view again. A commit still needs the
+        // composer that holds its message.
+        let writing = self.session.pending(Slot::Write);
+        if let Some(refs) = &self.work.refs
+            && writing
+            && refs.table.selectedRow() != self.work.last_ref
+        {
+            // Never mark a branch whose history is not the one on screen.
+            if self.work.last_ref < 0 {
+                // SAFETY: AppKit accepts nil as the sender of deselectAll:.
+                unsafe { refs.table.deselectAll(None) };
+            } else {
+                refs.select(self.work.last_ref as usize);
+            }
+        } else if let Some(refs) = &self.work.refs {
             let row = refs.table.selectedRow();
             if row != self.work.last_ref {
                 self.work.last_ref = row;
@@ -1589,6 +1636,7 @@ impl Window {
         }
         if let Some(filter) = &self.work.filter {
             let query = filter.stringValue().to_string();
+            self.work.sampled.clone_from(&query);
             if query != self.work.query {
                 self.work.query = query;
                 self.work.restore_history = None;
@@ -1642,7 +1690,7 @@ impl Window {
         if self.work.review {
             if let Some(Some(c)) = self.work.rows.get(i as usize) {
                 if c.side != Side::Staged {
-                    self.status.setStringValue(&ns(&format!("{}    ·    These working tree edits are excluded. Only the staged version is committed.",c.path.display())));
+                    self.tell(&ns(&format!("{}    ·    These working tree edits are excluded. Only the staged version is committed.",c.path.display())));
                 } else if let (Some(_), Some(editor)) = (&self.work.patch, &self.detail) {
                     self.status_summary();
                     if let Some((start, _)) = self

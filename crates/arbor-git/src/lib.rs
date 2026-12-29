@@ -213,8 +213,22 @@ impl Runner {
 }
 
 impl GitRead for Runner {
-    async fn save_times(&self, repo: &Checkout, cancel: &Cancellation) {
-        let _ = self.refresh_index(repo, cancel).await;
+    async fn save_times(&self, repo: &Checkout, cancel: &Cancellation) -> bool {
+        let dir = &repo.git_dir.canonical;
+        let index = || observation::stamp(&dir.join("index")).ok().flatten();
+        let locked = || entry_present(&dir.join("index.lock")).unwrap_or(true);
+        // Git saves nothing if someone else changed the index meanwhile. All
+        // is saved once a run finds nothing left to write.
+        for _ in 0..3 {
+            let before = index();
+            if before.is_none() || locked() || self.refresh_index(repo, cancel).await.is_err() {
+                return false;
+            }
+            if index() == before {
+                return !locked();
+            }
+        }
+        false
     }
     async fn recorded_setup(
         &self,
@@ -381,11 +395,18 @@ impl Runner {
             }
             Query::PushHosts(s, name, id) => {
                 let mut hosts = vec![];
-                for entry in self.remote_list(&s.repo, &cancel).await? {
+                let (list, _) = self.remote_list(&s.repo, &cancel).await?;
+                for entry in list {
+                    ensure!(!cancel.canceled(), "Canceled remote lookup.");
                     let remote = entry.name;
-                    let url = self.transport_url(&s, &remote, true, &cancel).await?;
-                    hosts.push((remote, url))
+                    if let Ok(url) = self.transport_url(&s, &remote, true, &cancel).await {
+                        hosts.push((remote, url))
+                    }
                 }
+                ensure!(
+                    !hosts.is_empty(),
+                    "No supported push endpoints. Check Remotes."
+                );
                 Ok(Answer::PushHosts(s, name, id, hosts))
             }
             Query::Excerpt(plan) => {
@@ -503,8 +524,8 @@ impl Runner {
                 )))
             }
             Query::RemoteList(s) => {
-                let list = self.remote_list(&s.repo, &cancel).await?;
-                Ok(Answer::RemoteList(s, list))
+                let (list, unsupported) = self.remote_list(&s.repo, &cancel).await?;
+                Ok(Answer::RemoteList(s, list, unsupported))
             }
             Query::OpenFile(repo, change, tool) => {
                 let file = handoff::working_file(&repo, &change)?;
@@ -840,11 +861,84 @@ impl Runner {
         }
     }
 }
+/// On a disk that ignores letter case, HEAD can spell its branch differently
+/// from the file that holds it, as after `git checkout MAIN`. Every other
+/// check knows the branch by the name that Git lists.
+pub(crate) fn stored_spelling(
+    name: &mut Vec<u8>,
+    tip: &arbor_domain::Oid,
+    branches: &[(&[u8], &[u8])],
+) {
+    if branches
+        .iter()
+        .any(|(branch, _)| *branch == name.as_slice())
+    {
+        return;
+    }
+    let mut same = branches
+        .iter()
+        .filter(|(branch, _)| aliases::same(branch, name));
+    if let (Some((branch, at)), None) = (same.next(), same.next())
+        && *at == tip.full().as_bytes()
+    {
+        *name = branch.to_vec();
+    }
+}
+/// Reads the upstream, NUL and `ahead 1, behind 2`, `gone` or nothing.
+fn upstream_state(row: &[u8]) -> (Option<Vec<u8>>, Option<(u64, u64)>) {
+    let Some(end) = row.iter().position(|b| *b == 0).filter(|end| *end > 0) else {
+        return (None, None);
+    };
+    let track = std::str::from_utf8(&row[end + 1..]).unwrap_or_default();
+    let count = |word: &str| {
+        track
+            .split(", ")
+            .find_map(|part| part.strip_prefix(word)?.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    let divergence = (track != "gone").then(|| (count("ahead "), count("behind ")));
+    (Some(row[..end].to_vec()), divergence)
+}
+fn branch_tips(refs: &[arbor_domain::history::Reference]) -> Vec<(&[u8], &[u8])> {
+    refs.iter()
+        .filter_map(|r| {
+            let name = r.name.strip_prefix(b"refs/heads/")?;
+            Some((name, r.tip.full().as_bytes()))
+        })
+        .collect()
+}
+/// Reads `HEAD@{seconds}`, NUL and the text of each entry, newest first.
+fn committed_since(log: &[u8], stopped: u64) -> bool {
+    let mut added = false;
+    for row in log.split(|b| *b == b'\n') {
+        let Some(end) = row.iter().position(|b| *b == 0) else {
+            return false;
+        };
+        let (when, text) = (&row[..end], &row[end + 1..]);
+        if !text.starts_with(b"commit") {
+            // "git pull --rebase" writes its own name instead of rebase.
+            return added
+                && [&b"rebase"[..], b"pull"]
+                    .iter()
+                    .any(|w| text.starts_with(w));
+        }
+        let when = std::str::from_utf8(when)
+            .ok()
+            .and_then(|v| v.split_once("@{")?.1.strip_suffix('}')?.parse::<u64>().ok());
+        // An earlier step may have been committed by hand as well.
+        if when.is_none_or(|when| when <= stopped) {
+            return added;
+        }
+        added |= !text.starts_with(b"commit (amend)");
+    }
+    false
+}
 impl Runner {
     /// After a copy, a restored backup or a mass touch, Git compares every
     /// file by content on each read until someone saves the new times. An
-    /// ordinary git status does, and locks the index only while saving. It
-    /// leaves out what cannot be saved. Another Git may hold the lock.
+    /// ordinary git status does. It locks the index only after comparing the
+    /// files, but then also compares the index with HEAD, so leave out the
+    /// search for renames. Another Git may hold the lock.
     async fn refresh_index(&self, repo: &Checkout, cancel: &Cancellation) -> Result<()> {
         verify(repo)?;
         let dir = &repo.git_dir.canonical;
@@ -857,6 +951,7 @@ impl Runner {
                     &[
                         "status",
                         "--porcelain",
+                        "--no-renames",
                         "--untracked-files=no",
                         "--ignore-submodules=all",
                         "-z",
@@ -872,23 +967,35 @@ impl Runner {
         Ok(())
     }
 
-    /// A hard reset removes Git's message for the stopped step. HEAD is then
-    /// still where the rebase itself last put it.
-    async fn step_undone(&self, repo: &Checkout, cancel: &Cancellation) -> bool {
-        let args = ["reflog", "show", "--format=%H%x00%gs", "-n", "100", "HEAD"];
-        let Ok(log) = self
-            .read(&repo.root.canonical, &[&args[..], &["--"]].concat(), cancel)
-            .await
-        else {
+    /// Whether someone committed the step at which this rebase stopped. Git
+    /// drops a step that was undone in any other way, so believe only its own
+    /// record of a new commit since the stop, right after the rebase's last
+    /// move of HEAD. Skip has the same result, so doubt costs nothing.
+    async fn step_committed(&self, repo: &Checkout, cancel: &Cancellation) -> bool {
+        let stop = repo.git_dir.canonical.join("rebase-merge/stopped-sha");
+        let Some(stopped) = stop.symlink_metadata().ok().and_then(|m| {
+            m.modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+        }) else {
             return false;
         };
-        let mut rows = log.split(|b| *b == b'\n').filter_map(|row| {
-            let end = row.iter().position(|b| *b == 0)?;
-            Some((&row[..end], &row[end + 1..]))
-        });
-        let head = rows.clone().next().map(|(id, _)| id);
-        rows.find(|(_, text)| text.starts_with(b"rebase"))
-            .is_some_and(|(id, _)| Some(id) == head)
+        let args = [
+            "reflog",
+            "show",
+            "--no-show-signature",
+            "--date=unix",
+            "--format=%gd%x00%gs",
+            "-n",
+            "100",
+            "HEAD",
+            "--",
+        ];
+        let Ok(log) = self.read(&repo.root.canonical, &args, cancel).await else {
+            return false;
+        };
+        committed_since(&log, stopped.as_secs())
     }
 
     async fn collect_snapshot(
@@ -1021,12 +1128,34 @@ impl Runner {
         }
         let rebase_stop = if operation == arbor_domain::Operation::Rebase {
             let mut stop = status::rebase_stop(&repo, sequence_commit.as_ref())?;
-            stop.unfinished |= stop.blocked.is_none() && self.step_undone(&repo, cancel).await;
+            stop.unfinished |= stop.blocked.is_none() && !self.step_committed(&repo, cancel).await;
             Some(stop)
         } else {
             None
         };
         let (refs, replacements) = stored.reference_state(&repo, cancel).await?;
+        let mut status = status;
+        if let Some(arbor_domain::Head::Attached(name, tip)) = &mut status.head {
+            let spelled = name.clone();
+            stored_spelling(name, tip, &branch_tips(&refs));
+            // Git looked for settings under the name in HEAD.
+            if spelled != *name && status.upstream.is_none() {
+                let full = [b"refs/heads/", name.as_slice()].concat();
+                let args: [&std::ffi::OsStr; 3] = [
+                    "for-each-ref".as_ref(),
+                    "--format=%(upstream:lstrip=2)%00%(upstream:track,nobracket)".as_ref(),
+                    std::ffi::OsStr::from_bytes(&full),
+                ];
+                let row = self.read(&repo.root.canonical, &args, cancel).await?;
+                (status.upstream, status.divergence) = upstream_state(row.trim_ascii_end());
+            }
+        }
+        let mut rebase_stop = rebase_stop;
+        if let Some(stop) = &mut rebase_stop
+            && let (Some(name), Some(tip)) = (&mut stop.branch, &stop.original)
+        {
+            stored_spelling(name, tip, &branch_tips(&refs));
+        }
         features.replacements = replacements;
         Ok((
             Snapshot {

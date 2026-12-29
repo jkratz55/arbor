@@ -44,7 +44,12 @@ pub fn ledger(plan: &Replay) -> String {
         } else {
             row.verb.opcode()
         };
-        let target = row.rewritten.as_ref().map_or("—", Oid::short);
+        // During a pause it names the approved tree, not a commit.
+        let target = row
+            .rewritten
+            .as_ref()
+            .filter(|_| matches!(plan.state, arbor_app::replay::ReplayState::Finished { .. }))
+            .map_or("—", Oid::short);
         text.push_str(&format!(
             "\n{:>3}    {:9}    {}  →  {target}{}",
             row.original_position,

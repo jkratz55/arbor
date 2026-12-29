@@ -249,6 +249,13 @@ impl Window {
             }
             edit.value = if !record.message.is_empty() {
                 record.message.clone()
+            } else if let Some((_, text)) = self
+                .work
+                .unsent
+                .take()
+                .filter(|(target, _)| *target == record.target)
+            {
+                text
             } else if let Purpose::Amend { original, .. } = &edit.purpose {
                 original.trim_end().to_owned()
             } else {
@@ -390,6 +397,11 @@ impl Window {
                 .is_none_or(|s| s.trim().is_empty())
         {
             return;
+        }
+        // The review can still be refused or canceled. Without drafts nothing
+        // else would hold this text.
+        if let Some(record) = edit.record.as_ref().filter(|record| !record.enabled) {
+            self.work.unsent = Some((record.target.clone(), edit.value.clone()));
         }
         if self.snapshot.as_ref() != Some(&edit.snapshot)
             || self.stale_banner.is_some()

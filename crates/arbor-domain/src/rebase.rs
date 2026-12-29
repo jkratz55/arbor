@@ -96,7 +96,7 @@ impl crate::Snapshot {
             )
     }
 
-    pub fn skip_allowed(&self) -> bool {
+    fn step_known(&self) -> bool {
         self.sequence_commit.is_some()
             && !self.status.untracked_unknown
             && match self.operation {
@@ -108,6 +108,21 @@ impl crate::Snapshot {
                 _ => false,
             }
     }
+    /// Git put this step back on the list, because a file was in its way or
+    /// the commit could not be signed. It is still to come.
+    pub fn step_repeats(&self) -> bool {
+        self.operation == crate::Operation::Rebase
+            && self.sequence_commit.is_some()
+            && self.rebase_stop.as_ref().is_some_and(|stop| {
+                stop.remaining
+                    .first()
+                    .is_some_and(|(_, id)| *id == self.sequence_commit)
+            })
+    }
+    /// Git's own Skip would only apply a repeated step again.
+    pub fn skip_allowed(&self) -> bool {
+        self.step_known() && !self.step_repeats()
+    }
 
     /// Git leaves a commit out without a word if its resolution stages
     /// nothing. That differs from a step committed in a terminal, and from one
@@ -116,19 +131,16 @@ impl crate::Snapshot {
         let staged = |side| self.status.changes.iter().any(|c| c.side == side);
         !staged(crate::Side::Staged)
             && !staged(crate::Side::Conflict)
-            && self.rebase_stop.as_ref().is_some_and(|stop| {
-                stop.unfinished
-                    && stop
-                        .remaining
-                        .first()
-                        .is_none_or(|(_, id)| *id != self.sequence_commit)
-            })
+            && !self.step_repeats()
+            && self
+                .rebase_stop
+                .as_ref()
+                .is_some_and(|stop| stop.unfinished)
     }
 
     /// Why Continue is unavailable.
     pub fn continue_issue(&self) -> &'static str {
-        if self.operation == crate::Operation::Rebase && self.skip_allowed() && self.drops_commit()
-        {
+        if self.operation == crate::Operation::Rebase && self.step_known() && self.drops_commit() {
             "Nothing is staged for this commit, so Git would leave it out. Choose Skip to do that, or stage a change first."
         } else {
             "Check the active operation and resolve any remaining conflicts first."
@@ -148,7 +160,7 @@ impl crate::Snapshot {
             crate::Operation::Merge => {
                 self.merge_parent.is_some() && self.prepared_message.is_some()
             }
-            crate::Operation::Rebase => self.skip_allowed() && !self.drops_commit(),
+            crate::Operation::Rebase => self.step_known() && !self.drops_commit(),
             crate::Operation::CherryPick | crate::Operation::Revert => {
                 self.sequence_commit.is_some()
                     && self.prepared_message.is_some()

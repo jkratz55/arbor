@@ -168,7 +168,7 @@ impl Transaction<'_> {
         let dir = s.repo.git_dir.canonical.join("rebase-merge");
         let branch = [b"refs/heads/".as_slice(), plan.branch.as_slice()].concat();
         ensure!(
-            fs::read(dir.join("head-name"))?.trim_ascii() == branch
+            crate::aliases::same(fs::read(dir.join("head-name"))?.trim_ascii(), &branch)
                 && fs::read(dir.join("orig-head"))?.trim_ascii() == plan.original.full().as_bytes()
                 && fs::read(dir.join("onto"))?.trim_ascii() == plan.target.full().as_bytes(),
             "The checked-out rebase no longer matches the original branch, tip and base."
@@ -212,17 +212,24 @@ impl Transaction<'_> {
                 .map(str::to_owned)
                 .collect())
         };
-        let done = lines("done")?;
+        let mut done = lines("done")?;
         let remaining = lines("git-rebase-todo")?;
+        // Git lists a step once more for every attempt. The last one is still
+        // to come if Git has put it back.
+        done.dedup();
+        let repeated = s.step_repeats();
+        if repeated && done.last() == remaining.first() {
+            done.pop();
+        }
         let expected = plan
             .rows
             .iter()
             .map(|r| format!("{} {} Arbor", r.verb.opcode(), r.source.full()));
         ensure!(
-            !done.is_empty() && done.iter().chain(&remaining).cloned().eq(expected),
+            (repeated || !done.is_empty()) && done.iter().chain(&remaining).cloned().eq(expected),
             "The current Git instructions differ from the approved rebase. Inspect the sequence externally."
         );
-        let current = &mut plan.rows[done.len() - 1];
+        let current = &mut plan.rows[if repeated { done.len() } else { done.len() - 1 }];
         ensure!(
             s.sequence_commit.as_ref() == Some(&current.source),
             "Git stopped on an unexpected commit. Finish in Git or abort."
@@ -323,7 +330,19 @@ impl Transaction<'_> {
             bail!("Rebase ended without an attached branch. Inspect History.")
         };
         ensure!(
-            branch == &plan.branch && s.operation == Operation::Idle && s.status.clean(),
+            branch == &plan.branch
+                && s.operation == Operation::Idle
+                // Notes or a merge tool's backup may have appeared meanwhile,
+                // and Git never updates the folder of a submodule.
+                && s.status.changes.iter().all(|c| {
+                    c.side == Side::Unstaged
+                        && if c.code == b'?' {
+                            // Also one that was filled during the pause.
+                            c.submodule || !aborted
+                        } else {
+                            c.submodule && c.modes.stays_module()
+                        }
+                }),
             "Branch or checkout differs after rebase. Inspect History and Changes."
         );
         let summary = if aborted {
@@ -331,6 +350,9 @@ impl Transaction<'_> {
                 tip == &plan.original,
                 "Abort did not restore the expected original tip."
             );
+            for row in &mut plan.rows {
+                row.rewritten = None;
+            }
             format!("Rebase aborted. Restored {}", tip.short())
         } else {
             let groups = plan.groups().map_err(anyhow::Error::msg)?;
@@ -356,13 +378,27 @@ impl Transaction<'_> {
             ids.sort_unstable_by(|a, b| a.full().cmp(b.full()));
             ids.dedup();
             let changes = self.replay_changes(&ids, &plan).await?;
-            let mut changed_base = HashMap::new();
+            // Every path starts as it was before the first original commit that
+            // changed it. That one may be dropped, skipped or come later now.
+            let mut versions = HashMap::new();
+            for commit in &before {
+                for (name, (from, _)) in changes.get(&commit.oid).into_iter().flatten() {
+                    versions.entry(name.clone()).or_insert_with(|| from.clone());
+                }
+            }
             if let Some(delta) = changes.get(&plan.target) {
                 for (name, (_, to)) in delta {
-                    changed_base.insert(name.clone(), to.clone());
+                    versions.insert(name.clone(), to.clone());
                 }
             }
 
+            // A dropped or skipped step has no result.
+            for (index, row) in plan.rows.iter_mut().enumerate() {
+                if !groups.iter().any(|group| group.members.contains(&index)) {
+                    row.rewritten = None;
+                }
+            }
+            let mut parent = &plan.target.clone();
             for (group, result) in groups.iter().zip(&after) {
                 let source = &before[plan.rows[group.leader].original_position - 1];
                 ensure!(
@@ -387,7 +423,48 @@ impl Transaction<'_> {
                     );
                 }
                 let sources = group.members.iter().map(|i| &plan.rows[*i].source);
-                let adapted = verify_paths(sources, &result.oid, &changes, &mut changed_base)?;
+                let adapted = match verify_paths(sources, &result.oid, &changes, &mut versions) {
+                    // Nothing else may change what the user staged and approved.
+                    Ok(adapted) => {
+                        if let [only] = group.members.as_slice()
+                            && let Some(approved) = &plan.rows[*only].rewritten
+                        {
+                            ensure!(
+                                self.commit_headers(&result.oid).await?.tree == *approved,
+                                "The commit made after a conflict differs from the staged files you approved. Inspect {} in History.",
+                                result.oid.full()
+                            );
+                        }
+                        adapted
+                    }
+                    // Git also follows renames, and a conflict can need edits
+                    // in other files.
+                    Err(error) => {
+                        let steps: Vec<_> = group
+                            .members
+                            .iter()
+                            .map(|i| {
+                                let row = &plan.rows[*i];
+                                let base = match row.original_position {
+                                    1 => &plan.base,
+                                    n => &before[n - 2].oid,
+                                };
+                                (base, &row.source, row.rewritten.as_ref())
+                            })
+                            .collect();
+                        if !self
+                            .replayed_as_expected(parent, &steps, &result.oid)
+                            .await?
+                        {
+                            return Err(error);
+                        }
+                        for (name, (_, to)) in changes.get(&result.oid).into_iter().flatten() {
+                            versions.insert(name.clone(), to.clone());
+                        }
+                        true
+                    }
+                };
+                parent = &result.oid;
                 for &index in &group.members {
                     plan.rows[index].adapted = adapted;
                     plan.rows[index].rewritten = Some(result.oid.clone());
@@ -408,6 +485,34 @@ impl Transaction<'_> {
         self.store.save_replay(&s.repo, &plan)?;
         self.replay = Some(plan);
         Ok(summary)
+    }
+
+    /// Apply the original commits once more, away from the checkout, with the
+    /// staged tree of every resolution the user approved. True if that gives
+    /// the same tree.
+    async fn replayed_as_expected(
+        &self,
+        parent: &Oid,
+        steps: &[(&Oid, &Oid, Option<&Oid>)],
+        result: &Oid,
+    ) -> Result<bool> {
+        let s = &self.plan.expected;
+        let sandbox = super::forecast::Sandbox::new(self.git, &s.repo)?;
+        let mut tree = parent.clone();
+        for (base, source, approved) in steps {
+            if let Some(approved) = approved {
+                tree = (*approved).clone();
+                continue;
+            }
+            let (next, conflicts) = sandbox
+                .merge(self.root(), base, &tree, source, &self.token)
+                .await?;
+            if !conflicts.is_empty() {
+                return Ok(false);
+            }
+            tree = next;
+        }
+        Ok(self.commit_headers(result).await?.tree == tree)
     }
 
     async fn replay_changes(&self, ids: &[Oid], plan: &Replay) -> Result<Changes> {
@@ -481,14 +586,15 @@ impl Transaction<'_> {
 
 type Changes = HashMap<Oid, HashMap<Vec<u8>, (Vec<u8>, Vec<u8>)>>;
 
-/// Paths on an unchanged base must reproduce the exact blob and mode.
-/// A new base or explicit conflict resolution may legitimately change them.
+/// A path that a commit finds as its original did must end up with the exact
+/// blob and mode. Another base, another order or an explicit resolution may
+/// legitimately change them.
 /// A new path outside this group always requires manual inspection.
 fn verify_paths<'a>(
     sources: impl Iterator<Item = &'a Oid>,
     result: &Oid,
     changes: &Changes,
-    changed_base: &mut HashMap<Vec<u8>, Vec<u8>>,
+    versions: &mut HashMap<Vec<u8>, Vec<u8>>,
 ) -> Result<bool> {
     let mut expected = HashMap::new();
     let mut adapted = false;
@@ -510,7 +616,7 @@ fn verify_paths<'a>(
     }
     for (path, (old, new, discontinuous)) in expected {
         let delta = actual.and_then(|m| m.get(path));
-        let start = changed_base.get(path).unwrap_or(old);
+        let start = versions.get(path).unwrap_or(old);
         let finish = if let Some((from, to)) = delta {
             ensure!(
                 start == from,
@@ -528,7 +634,7 @@ fn verify_paths<'a>(
                 "A replayed change was lost or modified on an unchanged base. Inspect History."
             );
         }
-        changed_base.insert(path.clone(), finish.clone());
+        versions.insert(path.clone(), finish.clone());
     }
     Ok(adapted)
 }

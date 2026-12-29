@@ -16,6 +16,18 @@ impl Modes {
         after: 0o100644,
     };
 
+    /// A submodule on both sides, or on one that has nothing on the other. Git
+    /// then leaves its folder alone. It deletes the folder if a file or link
+    /// takes its place.
+    pub fn stays_module(self) -> bool {
+        let module = |mode| matches!(mode, 0 | 0o160000);
+        match self {
+            Self::Untracked => false,
+            Self::Pair { before, after } => module(before) && module(after),
+            Self::Conflict([base, ours, theirs, _]) => [base, ours, theirs].into_iter().all(module),
+        }
+    }
+
     pub fn partial_limit(self) -> Option<&'static str> {
         match self {
             Self::Pair { before, after }

@@ -279,6 +279,11 @@ impl GitWrite for Runner {
                 }
             } else if result.is_ok() && current.is_ok() {
                 "Applied"
+            } else if result
+                .as_ref()
+                .is_err_and(|error| error.is::<transport::NotSent>())
+            {
+                "Failed"
             } else {
                 "Uncertain"
             };
@@ -374,6 +379,7 @@ impl GitWrite for Runner {
             }),
             Err(error)
                 if error.is::<CommitMismatch>()
+                    || error.is::<transport::NotSent>()
                     || error.is::<arbor_app::operations::StaleTracking>() =>
             {
                 Err(error)
@@ -438,24 +444,26 @@ fn leaves_files_alone(action: &Action, operation: Operation) -> bool {
 const HOOK_FAILED: &str = ". The post-checkout hook reported a failure. Check what it does.";
 
 /// Git reports a file it could not replace, and then still exits normally.
+/// If a filter filled the kept part of its output, nobody can tell.
 fn unwritten(diagnostics: &[u8]) -> bool {
-    diagnostics.split(|b| *b == b'\n').any(|line| {
-        line.strip_prefix(b"error: ").is_some_and(|text| {
-            [
-                &b"unable to unlink "[..],
-                b"unable to create ",
-                b"unable to write ",
-                b"unable to stat ",
-                b"unable to read ",
-                b"cannot create ",
-                b"failed to open file ",
-                b"failed to read ",
-            ]
-            .iter()
-            .any(|start| text.starts_with(start))
-                || text.ends_with(b" was not filtered properly")
+    diagnostics.len() >= crate::runner::DIAGNOSTICS
+        || diagnostics.split(|b| *b == b'\n').any(|line| {
+            line.strip_prefix(b"error: ").is_some_and(|text| {
+                [
+                    &b"unable to unlink "[..],
+                    b"unable to create ",
+                    b"unable to write ",
+                    b"unable to stat ",
+                    b"unable to read ",
+                    b"cannot create ",
+                    b"failed to open file ",
+                    b"failed to read ",
+                ]
+                .iter()
+                .any(|start| text.starts_with(start))
+                    || text.ends_with(b" was not filtered properly")
+            })
         })
-    })
 }
 
 /// A hook may add files of its own.
@@ -627,6 +635,34 @@ impl Transaction<'_> {
         git.run(self.root(), args, input, &self.token, 2 * MIB, false)
             .await?
             .success()
+    }
+    /// Commits made on a detached HEAD belong to no branch. Leaving them would
+    /// hide them from everything but the reflog.
+    async fn keep_detached(&mut self) -> Result<String> {
+        let Some(Head::Detached(tip)) = &self.plan.expected.status.head else {
+            return Ok(String::new());
+        };
+        // Asking which refs contain it would walk the history once per ref.
+        let own = self
+            .read(&[
+                "rev-list",
+                "--max-count=1",
+                tip.full(),
+                "--not",
+                "--branches",
+                "--remotes",
+                "--tags",
+            ])
+            .await;
+        ensure!(!self.token.canceled(), "Canceled");
+        if own.is_ok_and(|own| own.is_empty()) {
+            return Ok(String::new());
+        }
+        self.protect_tip(tip).await?;
+        Ok(format!(
+            ". No branch holds {}, which you left. Find it in View → Recovery",
+            tip.short()
+        ))
     }
     /// Git reports a failing post-checkout hook like a failed switch, although
     /// the checkout is complete. Look at the result before reporting either.
@@ -971,6 +1007,8 @@ impl Transaction<'_> {
                         .any(|r| r.name == format!("refs/heads/{name}").as_bytes()),
                     "That branch already exists."
                 );
+                self.ensure_own_spelling(&format!("refs/heads/{name}"))
+                    .await?;
                 if *switch {
                     ensure!(
                         s.status.clean(),
@@ -981,7 +1019,13 @@ impl Transaction<'_> {
                     self.git
                         .check_blobs(s, Some(tip), start, &self.token)
                         .await?;
+                    self.keep_modules(start).await?;
                 }
+                let kept = if *switch && tip != Some(start) {
+                    self.keep_detached().await?
+                } else {
+                    String::new()
+                };
                 self.ready().await?;
                 let mut note = String::new();
                 if *switch {
@@ -1025,7 +1069,7 @@ impl Transaction<'_> {
                         "Checkout changed during branch creation."
                     )
                 }
-                Ok(format!("Created {name} at {}{note}", start.short()))
+                Ok(format!("Created {name} at {}{note}{kept}", start.short()))
             }
             Action::Switch { branch, tip } => {
                 self.valid_name(branch).await?;
@@ -1043,14 +1087,18 @@ impl Transaction<'_> {
                 let trees = self
                     .read(&["worktree", "list", "--porcelain", "-z"])
                     .await?;
-                ensure!(
-                    !trees
-                        .split(|b| *b == 0)
-                        .any(|r| r == format!("branch refs/heads/{branch}").as_bytes()),
-                    "Branch is already checked out."
-                );
+                self.ensure_distinct(branch).await?;
+                let full = format!("branch refs/heads/{branch}");
+                let mut used = false;
+                for row in trees.split(|b| *b == 0) {
+                    used |= row == full.as_bytes()
+                        || crate::aliases::same(row, full.as_bytes()) && self.folds_refs().await?;
+                }
+                ensure!(!used, "Branch is already checked out.");
                 let current = head.oid();
                 self.git.check_blobs(s, current, tip, &self.token).await?;
+                self.keep_modules(tip).await?;
+                let kept = self.keep_detached().await?;
                 self.ready().await?;
                 let expected = Head::Attached(branch.as_bytes().to_vec(), tip.clone());
                 let note = self
@@ -1070,7 +1118,7 @@ impl Transaction<'_> {
                         == Some(Head::Attached(branch.as_bytes().to_vec(), tip.clone())),
                     "Switch could not be verified."
                 );
-                Ok(format!("Switched to {branch}{note}"))
+                Ok(format!("Switched to {branch}{note}{kept}"))
             }
             Action::Undo { operation } => {
                 let Head::Attached(branch, id) = head else {
@@ -1165,6 +1213,7 @@ pub(crate) use files::entry_identity;
 mod forecast;
 mod integration;
 mod inventory;
+mod modules;
 mod objects;
 mod rebase;
 mod rebase_paths;

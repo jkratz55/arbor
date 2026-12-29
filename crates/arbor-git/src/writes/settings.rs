@@ -337,12 +337,18 @@ impl Runner {
                 == b"false",
             "Cannot establish reachability in a shallow repository."
         );
-        ensure!(
-            self.read(root, &["remote"], token).await?.is_empty()
-                || s.status.upstream.is_some()
-                    && s.status.divergence.is_some_and(|(a, b)| a > 0 && b == 0),
-            "Publication is unknown. Fetch and inspect tracking first."
-        );
-        Ok(())
+        if self.read(root, &["remote"], token).await?.is_empty() {
+            return Ok(());
+        }
+        match (&s.status.upstream, s.status.divergence) {
+            (Some(_), Some((ahead, 0))) if ahead > 0 => Ok(()),
+            (None, _) => bail!(
+                "This branch has no upstream, so Arbor cannot tell whether its commits were published. Set an upstream that this branch is ahead of, such as origin/main, or rewrite it with Git."
+            ),
+            (Some(upstream), _) => bail!(
+                "Arbor rewrites commits only while the branch is ahead of its upstream and not behind it. Compare it with {}, or rewrite it with Git.",
+                arbor_domain::display_bytes(upstream)
+            ),
+        }
     }
 }

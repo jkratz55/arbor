@@ -1452,7 +1452,8 @@ async fn lost_push_acknowledgment_is_verified_without_replaying() {
     let token = plan.cancel.clone();
     let interrupt = async {
         for _ in 0..800 {
-            if remote.join("accepted").exists() {
+            // The shell creates the file before it writes the line.
+            if fs::read(remote.join("accepted")).is_ok_and(|v| v == b"accepted\n") {
                 token.cancel();
                 return;
             }
@@ -2723,6 +2724,7 @@ async fn remote_endpoints_are_independent_explicit_and_revalidated() {
             .remote_list(&t.repo, &token)
             .await
             .unwrap()
+            .0
             .pop()
             .unwrap()
     };
@@ -11687,7 +11689,7 @@ async fn renaming_a_remote_stops_when_old_tracking_branches_use_the_new_name() {
     t.f.git(&["remote", "add", "origin", "/nowhere"]);
     t.f.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
     t.f.git(&["update-ref", "refs/remotes/upstream/main", "HEAD"]);
-    let remote = t.git.remote_list(&t.repo, &c).await.unwrap().remove(0);
+    let remote = t.git.remote_list(&t.repo, &c).await.unwrap().0.remove(0);
     let rename =
         |name: &str| Action::Reference(ReferenceEdit::RemoteRename(remote.clone(), name.into()));
     let error = t.execute(rename("upstream")).await.unwrap_err().to_string();
@@ -11719,7 +11721,7 @@ exec /usr/bin/git "$@"
 "#,
     );
     t.git = Runner::new(shim, t.f.home().to_owned()).unwrap();
-    let remote = t.git.remote_list(&t.repo, &c).await.unwrap().remove(0);
+    let remote = t.git.remote_list(&t.repo, &c).await.unwrap().0.remove(0);
     let remove = Action::Reference(ReferenceEdit::RemoteRemove(remote));
     assert!(t.execute(remove).await.unwrap().verified);
     assert_eq!(fs::read(t.f.home().join("updates")).unwrap(), b"x\n");
@@ -12565,6 +12567,22 @@ async fn abort_copies_what_a_conversion_leaves_out_but_not_exact_files() {
     }
 }
 
+/// Fixtures commit at a fixed date. This one tells the time.
+fn commit_now(f: &Fixture, args: &[&str]) {
+    let mut commit = f.command();
+    commit.env_remove("GIT_COMMITTER_DATE").args(args);
+    assert!(commit.output().unwrap().status.success());
+}
+/// A commit made within the second of the stop proves nothing.
+fn stopped_earlier(f: &Fixture) {
+    fs::File::options()
+        .write(true)
+        .open(f.root.join(".git/rebase-merge/stopped-sha"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(5))
+        .unwrap();
+}
+
 #[tokio::test]
 async fn a_rebase_goes_on_after_a_step_was_committed_or_put_back() {
     // Resolved and committed in a terminal.
@@ -12589,7 +12607,8 @@ async fn a_rebase_goes_on_after_a_step_was_committed_or_put_back() {
     );
     f.write("file", "both\n");
     f.git(&["add", "file"]);
-    f.git(&["commit", "-m", "One, resolved"]);
+    commit_now(&f, &["commit", "-m", "One, resolved"]);
+    stopped_earlier(&f);
     let committed = Test::new(f);
 
     // Put back because a file was in the way, which is gone now.
@@ -12735,6 +12754,229 @@ async fn continue_does_not_drop_a_step_after_a_hard_reset() {
     assert_eq!(String::from_utf8(log).unwrap(), "Two\nOne\nMain\nBase\n");
 }
 
+/// Nothing is staged and Git holds no message in any of these, but only a new
+/// commit since the stop means that the step is done.
+#[tokio::test]
+async fn continue_needs_proof_that_the_stopped_step_was_committed() {
+    let run = |f: &Fixture, args: &[&str], works: bool| {
+        let out = f.command().args(args).output().unwrap();
+        assert_eq!(out.status.success(), works, "{args:?}");
+    };
+    for case in [
+        "pull",
+        "pull.rebase",
+        "back",
+        "amend",
+        "no reflog",
+        "expired",
+        "second stop",
+    ] {
+        let f = plain(&[("file", "base\n"), ("other", "base\n")]);
+        f.git(&["switch", "-c", "topic"]);
+        f.write("zero", "0\n");
+        f.git(&["add", "."]);
+        f.git(&["commit", "-m", "Zero"]);
+        f.write("file", "topic\n");
+        f.git(&["commit", "-am", "One"]);
+        f.write("other", "topic\n");
+        f.git(&["commit", "-am", "Two"]);
+        f.git(&["switch", "main"]);
+        f.write("file", "main\n");
+        f.write("other", "main\n");
+        f.git(&["commit", "-am", "Main"]);
+        f.git(&["switch", "topic"]);
+        if case == "no reflog" {
+            f.git(&["config", "core.logAllRefUpdates", "false"]);
+            fs::remove_file(f.root.join(".git/logs/HEAD")).unwrap();
+        }
+        if case.starts_with("pull") {
+            let server = f.home().join("server.git");
+            let url = server.to_str().unwrap();
+            f.git(&["init", "--bare", url]);
+            f.git(&["push", url, "main"]);
+            if case == "pull" {
+                run(&f, &["pull", "--rebase", url, "main"], false);
+            } else {
+                f.git(&["config", "pull.rebase", "true"]);
+                run(&f, &["pull", url, "main"], false);
+            }
+        } else {
+            run(&f, &["rebase", "main"], false);
+        }
+        if case == "second stop" {
+            // One was committed by hand. Two then stopped, and was undone.
+            f.write("file", "both\n");
+            commit_now(&f, &["commit", "-am", "One, resolved"]);
+            let mut next = f.command();
+            next.env("GIT_EDITOR", "true");
+            next.args(["rebase", "--continue"]);
+            assert!(!next.output().unwrap().status.success());
+        } else {
+            stopped_earlier(&f);
+        }
+        match case {
+            "back" => run(&f, &["reset", "--hard", "HEAD~1"], true),
+            "expired" => run(&f, &["reflog", "expire", "--expire=now", "--all"], true),
+            _ => {}
+        }
+        run(&f, &["reset", "--hard"], true);
+        if case == "amend" {
+            commit_now(&f, &["commit", "--amend", "-m", "Zero, reworded"]);
+        }
+        let t = Test::new(f);
+        let s = t.snapshot().await;
+        assert_eq!(s.operation, Operation::Rebase, "{case}");
+        assert!(!s.continue_allowed() && s.skip_allowed(), "{case}");
+    }
+}
+
+/// Neither a deleted file nor a conversion is a reason for a copy.
+#[tokio::test]
+async fn abort_and_skip_leave_converted_files_to_history() {
+    for (attributes, deletes, skip) in [
+        ("* text=auto\n", true, false),
+        ("* text=auto\n", true, true),
+        ("*.csv text eol=crlf\n", false, false),
+        ("*.csv working-tree-encoding=UTF-16LE\n", true, true),
+    ] {
+        let f = plain(&[
+            (".gitattributes", attributes),
+            ("file", "base\n"),
+            ("gone", "bye\n"),
+        ]);
+        f.git(&["switch", "-c", "topic"]);
+        f.write("file", "topic\n");
+        // Larger than any copy Arbor keeps.
+        let body = if attributes.contains("UTF-16") {
+            "a\0,\0b\0\r\0\n\0".repeat(3_400_000)
+        } else {
+            "a,b,c,d,e,f,g\r\n".repeat(2_400_000)
+        };
+        fs::write(f.root.join("data.csv"), &body).unwrap();
+        for i in 0..20 {
+            f.write(
+                &format!("rows/{i}.csv"),
+                if body.contains('\0') { "" } else { "a\r\n" },
+            );
+        }
+        if deletes {
+            fs::remove_file(f.root.join("gone")).unwrap();
+        }
+        f.git(&["add", "-A"]);
+        f.git(&["commit", "-m", "Topic"]);
+        f.git(&["switch", "main"]);
+        f.write("file", "main\n");
+        f.git(&["commit", "-am", "Main"]);
+        let start = if skip { "cherry-pick" } else { "merge" };
+        let out = f.command().args([start, "topic"]).output().unwrap();
+        assert!(!out.status.success());
+        let t = Test::new(f);
+        let step = if skip {
+            Integration::Skip
+        } else {
+            Integration::Abort
+        };
+        let r = t.execute(Action::Integrate(step)).await;
+        assert!(r.unwrap().verified, "{attributes}");
+        assert!(!t.f.root.join("data.csv").exists());
+        let saved = t.db.archives(&t.repo).unwrap();
+        let copies: Vec<_> = saved.iter().filter_map(|a| a.path.as_ref()).collect();
+        assert_eq!(copies.len(), 1, "{attributes} {copies:?}");
+        assert_eq!(copies[0].bytes(), b"file");
+    }
+}
+
+/// An edit with the converted form of another text is still an edit.
+#[tokio::test]
+async fn abort_copies_an_edit_beside_a_conversion() {
+    let t = conflict_with_clean_addition(|f| {
+        f.write(".gitattributes", "clean text eol=crlf\n");
+        f.write("clean", "one\r\ntwo\r\n");
+    });
+    // Git stores the same bytes for mixed line endings.
+    t.f.write("clean", "one\r\ntwo\n");
+    t.f.git(&["add", "clean"]);
+    let r = t.execute(Action::Integrate(Integration::Abort)).await;
+    assert!(r.unwrap().verified);
+    let saved = t.db.archives(&t.repo).unwrap();
+    let copy = saved
+        .iter()
+        .find(|a| a.path.as_ref().is_some_and(|p| p.bytes() == b"clean"))
+        .unwrap();
+    let bytes = t.db.read_copy(&t.repo, copy.id).unwrap();
+    assert_eq!(bytes, b"one\r\ntwo\n");
+}
+
+/// The incoming file or link differs from the deleted folder by letter case.
+#[tokio::test]
+async fn abort_when_the_merge_replaced_a_folder_by_another_letter_case() {
+    for link in [false, true] {
+        let f = plain(&[("Lib/a", "a\n"), ("file", "base\n")]);
+        if !f.root.join("FILE").exists() {
+            return;
+        }
+        f.git(&["switch", "-c", "topic"]);
+        f.git(&["rm", "-r", "Lib"]);
+        if link {
+            std::os::unix::fs::symlink("file", f.root.join("lib")).unwrap();
+        } else {
+            f.write("lib", "incoming\n");
+        }
+        f.write("file", "topic\n");
+        f.git(&["add", "-A"]);
+        f.git(&["commit", "-m", "Topic"]);
+        f.git(&["switch", "main"]);
+        f.write("file", "main\n");
+        f.git(&["commit", "-am", "Main"]);
+        let merge = f.command().args(["merge", "topic"]).output().unwrap();
+        assert!(!merge.status.success());
+        let t = Test::new(f);
+        let r = t
+            .execute(Action::Integrate(Integration::Abort))
+            .await
+            .unwrap();
+        assert!(
+            r.verified && !r.summary.contains("Recovery"),
+            "{}",
+            r.summary
+        );
+        assert_eq!(fs::read(t.f.root.join("Lib/a")).unwrap(), b"a\n");
+    }
+}
+
+#[tokio::test]
+async fn a_fetch_says_why_a_tracking_branch_was_not_updated() {
+    use arbor_app::operations::Transfer;
+    for (denied, reason) in [
+        (true, "Access denied"),
+        (false, "Another fetch may be running"),
+    ] {
+        let f = plain(&[("file", "base\n")]);
+        let server = f.home().join("server.git");
+        let url = server.to_str().unwrap();
+        f.git(&["init", "--bare", url]);
+        f.git(&["remote", "add", "origin", url]);
+        f.git(&["push", "origin", "main:team/a"]);
+        f.git(&["commit", "--allow-empty", "-m", "Next"]);
+        f.git(&["push", url, "main:team/a"]);
+        f.git(&["update-ref", "refs/remotes/origin/team/a", "main~1"]);
+        let folder = f.root.join(".git/refs/remotes/origin/team");
+        if denied {
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+        } else {
+            fs::write(folder.join("a.lock"), "").unwrap();
+        }
+        let t = Test::new(f);
+        let s = t.snapshot().await;
+        let c = Cancellation::default();
+        let plan = t.git.prepare(&s, Transfer::Fetch, "origin", &c).await;
+        let r = t.execute(Action::Transfer(plan.unwrap())).await;
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = r.unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
 /// With several checkout workers Git words a failed file differently.
 #[tokio::test]
 async fn switch_reports_a_file_that_a_parallel_checkout_could_not_write() {
@@ -12757,4 +12999,1285 @@ async fn switch_reports_a_file_that_a_parallel_checkout_could_not_write() {
     fs::set_permissions(t.f.root.join("dir"), fs::Permissions::from_mode(0o755)).unwrap();
     let error = r.unwrap_err().to_string();
     assert!(error.contains("some files differ"), "{error}");
+}
+
+fn expire_all(t: &Test) {
+    let db = rusqlite::Connection::open(t.f.home().join("store/Arbor.sqlite")).unwrap();
+    db.execute("UPDATE recovery SET expires=unixepoch()-1000", [])
+        .unwrap();
+}
+fn copies_on_disk(t: &Test) -> usize {
+    let store = fs::read_dir(t.f.home().join("store")).unwrap();
+    let names = store.map(|entry| entry.unwrap().file_name());
+    names
+        .filter(|name| name.to_string_lossy().starts_with("copy-"))
+        .count()
+}
+
+/// Nobody can open that worktree again. Its copies must still expire, and
+/// must not hide while they fill the space the repository shares.
+#[tokio::test]
+async fn recovery_copies_outlive_a_removed_worktree_only_until_they_expire() {
+    use arbor_app::operations::TreeAction::Remove;
+    let f = plain(&[("file", "saved\n")]);
+    for name in ["side", "kept"] {
+        f.git(&["worktree", "add", "-b", name, &format!("../{name}"), "main"]);
+    }
+    let t = Test::new(f);
+    let c = Cancellation::default();
+    let trees = t.git.trees(&t.repo, &c).await.unwrap();
+    let mut removed = None;
+    for name in ["side", "kept"] {
+        let tree = trees.iter().find(|tree| tree.path.ends_with(name)).unwrap();
+        let repo = Arc::new(inspect(&tree.path).unwrap());
+        fs::write(tree.path.join("file"), format!("edited in {name}\n")).unwrap();
+        let s = Arc::new(t.git.snapshot(repo.clone(), &c).await.unwrap());
+        let change = Comparison::Change(s.status.changes[0].clone());
+        let patch = Arc::new(t.git.patch(&repo, change, &c).await.unwrap());
+        let discard = Plan::new(s, Action::Discard(patch));
+        t.git.execute(discard, t.db.clone()).await.unwrap();
+        assert_eq!(t.db.archives(&repo).unwrap().len(), 1);
+        if name == "side" {
+            use arbor_app::store::{Local, Store};
+            t.db.library(Local::Remember(repo.clone(), true)).unwrap();
+            removed = Some(tree.clone());
+        }
+    }
+    assert!(t.db.archives(&t.repo).unwrap().is_empty());
+    let trees = t.git.trees(&t.repo, &c).await.unwrap();
+    let path = removed.unwrap().path;
+    let tree = trees.into_iter().find(|tree| tree.path == path).unwrap();
+    t.execute(Action::Tree(Remove(tree))).await.unwrap();
+    let left = t.db.archives(&t.repo).unwrap();
+    assert!(left.len() == 1 && left[0].elsewhere && left[0].expected.is_none());
+    let bytes = t.db.read_copy(&t.repo, left[0].id).unwrap();
+    assert_eq!(bytes, b"edited in side\n");
+    assert_eq!(copies_on_disk(&t), 2);
+    expire_all(&t);
+    t.f.write("file", "more\n");
+    t.file("file", Side::Unstaged).await;
+    t.execute(approve(&t.git, &t.repo).await).await.unwrap();
+    // The other worktree still exists and looks after its own.
+    assert_eq!(copies_on_disk(&t), 1);
+    assert!(t.db.archives(&t.repo).unwrap().iter().all(|a| !a.elsewhere));
+}
+
+/// Git can note the new place relative to its own folder.
+#[tokio::test]
+async fn recovery_copies_follow_a_worktree_that_git_moved() {
+    for relative in ["false", "true"] {
+        let f = plain(&[("file", "saved\n")]);
+        f.git(&["config", "worktree.useRelativePaths", relative]);
+        f.git(&["worktree", "add", "-b", "side", "../side", "main"]);
+        let t = Test::new(f);
+        let c = Cancellation::default();
+        let side = t.f.home().join("side");
+        let repo = Arc::new(inspect(&side).unwrap());
+        fs::write(side.join("file"), "edited\n").unwrap();
+        let s = Arc::new(t.git.snapshot(repo.clone(), &c).await.unwrap());
+        let change = Comparison::Change(s.status.changes[0].clone());
+        let patch = Arc::new(t.git.patch(&repo, change, &c).await.unwrap());
+        let discard = Plan::new(s, Action::Discard(patch));
+        t.git.execute(discard, t.db.clone()).await.unwrap();
+        t.f.git(&["worktree", "move", "../side", "../moved"]);
+        let moved = inspect(&t.f.home().join("moved")).unwrap();
+        let left = t.db.archives(&moved).unwrap();
+        assert!(left.len() == 1 && left[0].elsewhere, "{relative}");
+    }
+}
+
+#[tokio::test]
+async fn recovery_copies_follow_a_moved_repository() {
+    for how in ["renamed", "linked", "letters"] {
+        let mut t = Test::new(plain(&[("file", "saved\n")]));
+        t.f.write("file", "edited\n");
+        let patch = t.patch("file", Side::Unstaged).await;
+        t.execute(Action::Discard(patch)).await.unwrap();
+        let old = t.f.root.clone();
+        let name = old.file_name().unwrap().to_str().unwrap().to_uppercase();
+        let moved = old.with_file_name(if how == "letters" { &name } else { "renamed" });
+        fs::rename(&old, &moved).unwrap();
+        if how == "linked" {
+            std::os::unix::fs::symlink(&moved, &old).unwrap();
+        }
+        t.f.root = moved.clone();
+        t.repo = Arc::new(inspect(&moved).unwrap());
+        let left = t.db.archives(&t.repo).unwrap();
+        assert!(left.len() == 1 && left[0].elsewhere, "{how}");
+        let action = Action::RemoveBackup(left[0].id);
+        t.execute(action).await.unwrap();
+        assert_eq!(copies_on_disk(&t), 0, "{how}");
+    }
+}
+
+/// Git keeps files of its own in these worktrees.
+#[tokio::test]
+async fn an_untouched_worktree_can_be_removed_with_reftable_or_fsmonitor() {
+    use arbor_app::operations::TreeAction::{Create, Remove};
+    use arbor_app::store::{Local, Store};
+    for watched in [false, true] {
+        let f = plain(&[("file", "base\n")]);
+        let f = if watched { f } else { reftable(f) };
+        if watched {
+            f.git(&["config", "core.fsmonitor", "true"]);
+        }
+        let t = Test::new(f);
+        let c = Cancellation::default();
+        let path = t.f.home().canonicalize().unwrap().join("tree");
+        let create = Create(path.clone(), "side".into(), commit_id(&t, "main"));
+        t.execute(Action::Tree(create)).await.unwrap();
+        let other = Arc::new(inspect(&path).unwrap());
+        t.db.library(Local::Remember(other.clone(), true)).unwrap();
+        // Looking at it starts the file watcher.
+        t.git.snapshot(other, &c).await.unwrap();
+        let trees = t.git.trees(&t.repo, &c).await.unwrap();
+        let tree = trees.into_iter().find(|tree| tree.path == path).unwrap();
+        let r = t.execute(Action::Tree(Remove(tree))).await;
+        let stop = ["fsmonitor--daemon", "stop"];
+        let _ = t.f.command().args(stop).output();
+        r.unwrap();
+        assert!(!path.exists(), "watched: {watched}");
+    }
+}
+
+/// Git finds a branch by any spelling here, but stores only one of them.
+#[tokio::test]
+async fn names_that_differ_only_by_letter_case_never_share_a_file() {
+    use arbor_app::operations::ReferenceEdit;
+    let f = plain(&[("file", "base\n")]);
+    if !f.root.join("FILE").exists() {
+        return;
+    }
+    f.git(&["branch", "feature/a"]);
+    f.git(&["branch", "topic"]);
+    f.git(&["update-ref", "refs/remotes/origin/Feature/b", "main"]);
+    let mapping = "+refs/heads/*:refs/remotes/origin/*";
+    f.git(&["config", "remote.origin.fetch", mapping]);
+    f.git(&["pack-refs", "--all"]);
+    let t = Test::new(f);
+    let tip = commit_id(&t, "main");
+    let create = |name: &str, switch| Action::Branch {
+        name: name.into(),
+        start: None,
+        switch,
+    };
+    let topic = t.branch("topic").await;
+    for action in [
+        create("Topic", false),
+        create("Feature/b", true),
+        Action::Reference(ReferenceEdit::Rename(topic, "FEATURE/c".into())),
+        Action::Track {
+            local: "Feature/b".into(),
+            upstream: "origin/Feature/b".into(),
+            tip: tip.clone(),
+            checkout: true,
+        },
+    ] {
+        let error = t.execute(action).await.unwrap_err().to_string();
+        assert!(error.contains("ignores letter case"), "{error}");
+    }
+    let topic = t.branch("topic").await;
+    let respell = ReferenceEdit::Rename(topic, "TOPIC".into());
+    let error = t.execute(Action::Reference(respell)).await.unwrap_err();
+    assert!(error.to_string().contains("another name first"), "{error}");
+    use arbor_app::operations::TreeAction;
+    let place = t.f.home().canonicalize().unwrap().join("tree");
+    let tree = TreeAction::Create(place.clone(), "Topic".into(), tip.clone());
+    let error = t.execute(Action::Tree(tree)).await.unwrap_err();
+    assert!(error.to_string().contains("ignores letter case"), "{error}");
+    t.execute(create("feature/b", true)).await.unwrap();
+    // Checked out elsewhere, in other letters.
+    t.f.git(&["update-ref", "refs/heads/used", "main"]);
+    t.f.git(&["worktree", "add", place.to_str().unwrap(), "USED"]);
+    let trees = t.git.trees(&t.repo, &Cancellation::default()).await;
+    assert_eq!(trees.unwrap()[1].branch, "used");
+    let switch = Action::Switch {
+        branch: "used".into(),
+        tip: tip.clone(),
+    };
+    let error = t.execute(switch).await.unwrap_err();
+    assert!(error.to_string().contains("already checked out"), "{error}");
+    // Someone else's pair. Git would change both.
+    t.f.git(&["update-ref", "refs/heads/Topic", "main"]);
+    let topic = t.branch("topic").await;
+    for action in [
+        Action::Reference(ReferenceEdit::Delete(topic)),
+        Action::Switch {
+            branch: "topic".into(),
+            tip,
+        },
+    ] {
+        let error = t.execute(action).await.unwrap_err().to_string();
+        assert!(error.contains("only by letter case"), "{error}");
+    }
+    // Git accepts this and keeps the spelling in HEAD.
+    t.f.git(&["update-ref", "refs/heads/plain", "main"]);
+    t.f.git(&["checkout", "PLAIN"]);
+    let s = t.snapshot().await;
+    assert_eq!(s.status.head.as_ref().unwrap().label(), "plain");
+}
+
+#[tokio::test]
+async fn a_fetch_names_a_branch_that_was_stored_under_another_spelling() {
+    use arbor_app::operations::Transfer;
+    let f = plain(&[("file", "base\n")]);
+    if !f.root.join("FILE").exists() {
+        return;
+    }
+    let server = f.home().join("server.git");
+    let url = server.to_str().unwrap();
+    f.git(&["init", "--bare", "--ref-format=reftable", url]);
+    f.git(&["remote", "add", "origin", url]);
+    f.git(&["push", url, "main:main", "main:feature/a"]);
+    f.git(&["fetch", "origin"]);
+    let t = Test::new(f);
+    for named in [false, true] {
+        if named {
+            t.f.git(&["push", url, "main:Feature/b"]);
+        }
+        let s = t.snapshot().await;
+        let c = Cancellation::default();
+        let plan = t.git.prepare(&s, Transfer::Fetch, "origin", &c).await;
+        let r = t.execute(Action::Transfer(plan.unwrap())).await.unwrap();
+        let text = "lists Feature/b as feature/b";
+        assert_eq!(r.summary.contains(text), named, "{}", r.summary);
+    }
+}
+
+/// Git puts a step back on its list if the signer refuses.
+#[tokio::test]
+async fn a_rebase_goes_on_after_a_signature_was_refused() {
+    let f = plain(&[("file", "base\n")]);
+    f.configure_ssh_signer();
+    let signer = f.home().join("sign.sh");
+    // The first step is signed, every later one is refused.
+    let script = "#!/bin/sh\nif [ -e \"$HOME/deny\" ]; then\n[ -e \"$HOME/once\" ] && exit 1\n: > \"$HOME/once\"\nfi\nexec /usr/bin/ssh-keygen \"$@\"\n";
+    fs::write(&signer, script).unwrap();
+    fs::set_permissions(&signer, fs::Permissions::from_mode(0o755)).unwrap();
+    f.git(&["config", "gpg.ssh.program", signer.to_str().unwrap()]);
+    f.git(&["switch", "-c", "topic"]);
+    for name in ["one", "two", "three"] {
+        f.write(name, name);
+        f.git(&["add", "."]);
+        f.git(&["commit", "-m", name]);
+    }
+    f.git(&["switch", "main"]);
+    f.write("file", "main\n");
+    f.git(&["commit", "-am", "Main"]);
+    f.git(&["switch", "topic"]);
+    fs::write(f.home().join("deny"), "").unwrap();
+    let t = planned(f);
+    let c = Cancellation::default();
+    let s = t.snapshot().await;
+    let series = t.git.series(&s, &commit_id(&t, "main"), &c).await.unwrap();
+    let r = t.execute(Action::Rebase(series)).await.unwrap();
+    assert!(r.paused && r.summary.contains("signing"), "{}", r.summary);
+    let s = t.snapshot().await;
+    // Newer Git keeps this step instead of putting it back on the list.
+    assert!(s.continue_allowed() && s.skip_allowed() != s.step_repeats());
+    if s.step_repeats() {
+        // Git would apply its own commit again, without these.
+        t.f.write("extra", "mine\n");
+        t.f.git(&["add", "extra"]);
+        let r = t.execute(Action::Integrate(Integration::Continue)).await;
+        let error = r.unwrap_err().to_string();
+        assert!(error.contains("leave your changes out"), "{error}");
+        assert!(t.f.root.join("extra").exists());
+        t.f.git(&["rm", "--quiet", "--force", "extra"]);
+    }
+    // Refused twice more, then allowed.
+    for _ in 0..2 {
+        let r = t.execute(Action::Integrate(Integration::Continue)).await;
+        let text = r.map_or_else(|error| error.to_string(), |r| r.summary);
+        assert!(text.contains("still") && text.contains("signing"), "{text}");
+        assert!(t.snapshot().await.continue_allowed());
+    }
+    fs::remove_file(t.f.home().join("deny")).unwrap();
+    let r = t.execute(Action::Integrate(Integration::Continue)).await;
+    assert!(r.unwrap().verified);
+    let log = t.f.git(&["log", "--format=%s", "topic"]);
+    assert_eq!(
+        String::from_utf8(log).unwrap(),
+        "three\ntwo\none\nMain\nBase\n"
+    );
+}
+
+/// Git 2.54 lists the step again for every attempt, also after it is done.
+#[tokio::test]
+async fn a_conflict_after_a_repeated_step_can_be_continued() {
+    let f = plain(&[("file", "base\n")]);
+    f.configure_ssh_signer();
+    let signer = f.home().join("sign.sh");
+    let script = "#!/bin/sh\n[ -e \"$HOME/deny\" ] && exit 1\nexec /usr/bin/ssh-keygen \"$@\"\n";
+    fs::write(&signer, script).unwrap();
+    fs::set_permissions(&signer, fs::Permissions::from_mode(0o755)).unwrap();
+    f.git(&["config", "gpg.ssh.program", signer.to_str().unwrap()]);
+    f.git(&["switch", "-c", "topic"]);
+    f.write("one", "1\n");
+    f.git(&["add", "."]);
+    f.git(&["commit", "-m", "One"]);
+    f.write("file", "topic\n");
+    f.git(&["commit", "-am", "Two"]);
+    f.git(&["switch", "main"]);
+    f.write("file", "main\n");
+    f.git(&["commit", "-am", "Main"]);
+    f.git(&["switch", "topic"]);
+    fs::write(f.home().join("deny"), "").unwrap();
+    let t = planned(f);
+    let c = Cancellation::default();
+    let s = t.snapshot().await;
+    let series = t.git.series(&s, &commit_id(&t, "main"), &c).await.unwrap();
+    assert!(t.execute(Action::Rebase(series)).await.unwrap().paused);
+    fs::remove_file(t.f.home().join("deny")).unwrap();
+    let r = t.execute(Action::Integrate(Integration::Continue)).await;
+    assert!(r.unwrap().paused);
+    t.f.write("file", "both\n");
+    t.f.git(&["add", "file"]);
+    let r = t.execute(Action::Integrate(Integration::Continue)).await;
+    assert!(r.unwrap().verified);
+    let log = t.f.git(&["log", "--format=%s", "topic"]);
+    assert_eq!(String::from_utf8(log).unwrap(), "Two\nOne\nMain\nBase\n");
+}
+
+#[tokio::test]
+async fn a_rebase_of_a_branch_that_head_spells_differently_can_be_aborted() {
+    let f = plain(&[("file", "base\n")]);
+    if !f.root.join("FILE").exists() {
+        return;
+    }
+    f.git(&["switch", "-c", "topic"]);
+    f.write("file", "topic\n");
+    f.git(&["commit", "-am", "One"]);
+    f.git(&["switch", "main"]);
+    f.write("file", "main\n");
+    f.git(&["commit", "-am", "Main"]);
+    f.git(&["checkout", "TOPIC"]);
+    let t = planned(f);
+    let c = Cancellation::default();
+    let s = t.snapshot().await;
+    let series = t.git.series(&s, &commit_id(&t, "main"), &c).await.unwrap();
+    assert!(t.execute(Action::Rebase(series)).await.unwrap().paused);
+    let r = t.execute(Action::Integrate(Integration::Abort)).await;
+    assert!(r.unwrap().verified);
+    let head = t.snapshot().await.status.head.clone();
+    assert_eq!(head.unwrap().label(), "topic");
+    t.f.git(&["checkout", "TOPIC"]);
+    let topic = t.branch("topic").await;
+    let edit = arbor_app::operations::ReferenceEdit::Rename(topic, "other".into());
+    let error = t.execute(Action::Reference(edit)).await.unwrap_err();
+    assert!(error.to_string().contains("other letters"), "{error}");
+}
+
+/// The server still has what it had. Nothing is left to verify.
+#[tokio::test]
+async fn a_refused_push_can_be_repeated() {
+    use arbor_app::operations::Transfer;
+    let f = plain(&[("file", "base\n")]);
+    let server = f.home().join("server.git");
+    let url = server.to_str().unwrap();
+    f.git(&["init", "--bare", url]);
+    f.git(&["remote", "add", "origin", url]);
+    f.git(&["push", "-u", "origin", "main"]);
+    f.git(&["commit", "--allow-empty", "-m", "Next"]);
+    let hooks = [
+        (f.root.join(".git/hooks/pre-push"), "pre-push hook"),
+        (
+            server.join("hooks/pre-receive"),
+            "pre-receive hook declined",
+        ),
+    ];
+    let t = Test::new(f);
+    let push = async || {
+        let s = t.snapshot().await;
+        let c = Cancellation::default();
+        let plan = t.git.prepare(&s, Transfer::Push, "origin", &c).await;
+        t.execute(Action::Transfer(plan.unwrap())).await
+    };
+    for (hook, reason) in hooks {
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = push().await.unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+        assert!(!error.contains("Verify Remote"), "{error}");
+        assert_eq!(t.db.activity(&t.repo).unwrap()[0].phase, "Failed");
+        fs::remove_file(&hook).unwrap();
+    }
+    assert!(push().await.unwrap().verified);
+}
+
+#[tokio::test]
+async fn a_publish_stops_before_the_tracking_branch_gets_another_name() {
+    use arbor_app::operations::Transfer;
+    let f = plain(&[("file", "base\n")]);
+    if !f.root.join("FILE").exists() {
+        return;
+    }
+    let server = f.home().join("server.git");
+    let url = server.to_str().unwrap();
+    f.git(&["init", "--bare", url]);
+    f.git(&["remote", "add", "origin", url]);
+    f.git(&["push", url, "main:Feature/b"]);
+    f.git(&["fetch", "origin"]);
+    f.git(&["switch", "-c", "feature/x"]);
+    let t = Test::new(f);
+    let s = t.snapshot().await;
+    let c = Cancellation::default();
+    let plan = t.git.prepare(&s, Transfer::Publish, "origin", &c).await;
+    let r = t.execute(Action::Transfer(plan.unwrap())).await;
+    let error = r.unwrap_err().to_string();
+    assert!(error.contains("origin/Feature already exists"), "{error}");
+    let sent = t.f.git(&["ls-remote", "origin", "refs/heads/feature/x"]);
+    assert!(sent.is_empty());
+}
+
+#[tokio::test]
+async fn an_unusual_remote_does_not_hide_the_others() {
+    use arbor_app::operations::{ReferenceEdit, Remote};
+    let f = plain(&[("file", "base\n")]);
+    let server = f.home().join("server.git");
+    let url = server.to_str().unwrap();
+    f.git(&["init", "--bare", url]);
+    f.git(&["remote", "add", "origin", url]);
+    f.git(&["remote", "add", "backup", "../elsewhere.git"]);
+    f.git(&["remote", "add", "team/fork", url]);
+    let t = Test::new(f);
+    let c = Cancellation::default();
+    let (list, others) = t.git.remote_list(&t.repo, &c).await.unwrap();
+    assert!(list.len() == 1 && list[0].name == "origin");
+    let s = t.snapshot().await;
+    let id = commit_id(&t, "main");
+    let query = arbor_app::Query::PushHosts(s, "v1".into(), id);
+    let hosts = arbor_app::GitRead::read(&t.git, query, c.clone()).await;
+    let Ok(arbor_app::Answer::PushHosts(.., hosts)) = hosts else {
+        panic!("no destinations for a tag")
+    };
+    assert_eq!(hosts, [("origin".to_owned(), url.to_owned())]);
+    assert_eq!(others, ["backup", "team/fork"]);
+    let origin = Remote {
+        name: "origin".into(),
+        fetch: url.into(),
+        push: None,
+    };
+    for edit in [
+        ReferenceEdit::RemoteAdd("third".into(), url.into()),
+        ReferenceEdit::RemoteRename(origin, "server".into()),
+    ] {
+        t.execute(Action::Reference(edit)).await.unwrap();
+    }
+    let (list, others) = t.git.remote_list(&t.repo, &c).await.unwrap();
+    assert_eq!((list.len(), others.len()), (2, 2));
+}
+
+#[tokio::test]
+async fn leaving_a_detached_head_keeps_commits_that_no_branch_has() {
+    for (held, new) in [(false, false), (false, true), (true, false)] {
+        let f = plain(&[("file", "base\n")]);
+        f.git(&["checkout", "--detach"]);
+        f.git(&["commit", "--allow-empty", "-m", "Only here"]);
+        if held {
+            f.git(&["tag", "kept"]);
+        }
+        let t = Test::new(f);
+        let left = commit_id(&t, "HEAD");
+        let tip = commit_id(&t, "main");
+        let action = if new {
+            Action::Branch {
+                name: "other".into(),
+                start: Some(tip),
+                switch: true,
+            }
+        } else {
+            Action::Switch {
+                branch: "main".into(),
+                tip,
+            }
+        };
+        let r = t.execute(action).await.unwrap();
+        assert_eq!(r.summary.contains(left.short()), !held, "{}", r.summary);
+        let kept = t.db.archives(&t.repo).unwrap();
+        assert_eq!(kept.iter().any(|a| a.oid.as_ref() == Some(&left)), !held);
+    }
+}
+
+/// Each commit changes its own line. Another order or a gap is no surprise.
+#[tokio::test]
+async fn a_rebase_can_reorder_drop_and_skip_commits_of_one_file() {
+    use arbor_domain::rebase::Verb;
+    let text = |v: [&str; 3]| {
+        let gap = "1\n2\n3\n4\n5\n";
+        format!("{}\n{gap}{}\n{gap}{}\n", v[0], v[1], v[2])
+    };
+    for (case, onto, titles) in [
+        ("reorder", "main~1", "Three\nOne\nTwo\nBase\n"),
+        ("reorder", "main", "Three\nOne\nTwo\nMain\nBase\n"),
+        ("drop", "main~1", "Three\nTwo\nBase\n"),
+        ("drop", "main", "Three\nTwo\nMain\nBase\n"),
+        ("skip", "main", "Three\nTwo\nMain\nBase\n"),
+    ] {
+        let base = text(["a", "b", "c"]);
+        let f = plain(&[("file", &base), ("other", "base\n")]);
+        f.git(&["switch", "-c", "topic"]);
+        if case == "skip" {
+            f.write("other", "topic\n");
+        }
+        for (title, lines) in [
+            ("One", ["A", "b", "c"]),
+            ("Two", ["A", "B", "c"]),
+            ("Three", ["A", "B", "C"]),
+        ] {
+            f.write("file", text(lines));
+            f.git(&["commit", "-am", title]);
+        }
+        f.git(&["switch", "main"]);
+        f.write("other", "main\n");
+        f.git(&["commit", "-am", "Main"]);
+        f.git(&["switch", "topic"]);
+        let t = planned(f);
+        let c = Cancellation::default();
+        let s = t.snapshot().await;
+        let mut series = t.git.series(&s, &commit_id(&t, onto), &c).await.unwrap();
+        match case {
+            "reorder" => series.steps.swap(0, 1),
+            "drop" => series.steps[0].verb = Verb::Drop,
+            _ => {}
+        }
+        let mut r = t.execute(Action::Rebase(series)).await.unwrap();
+        if case == "skip" {
+            assert!(r.paused);
+            r = t
+                .execute(Action::Integrate(Integration::Skip))
+                .await
+                .unwrap();
+        }
+        assert!(r.verified && !r.paused, "{case} {onto}");
+        assert_eq!(t.db.activity(&t.repo).unwrap()[0].phase, "Applied");
+        let log = t.f.git(&["log", "--format=%s", "topic"]);
+        assert_eq!(String::from_utf8(log).unwrap(), titles, "{case} {onto}");
+        let first = if case == "reorder" { "A" } else { "a" };
+        let file = fs::read_to_string(t.f.root.join("file")).unwrap();
+        assert_eq!(file, text([first, "B", "C"]));
+    }
+}
+
+#[tokio::test]
+async fn a_rebase_is_confirmed_beside_a_new_untracked_file() {
+    let t = paused_plan(false).await;
+    let c = Cancellation::default();
+    let (s, change) = conflict_of(&t).await;
+    let file = Arc::new(t.git.whole_conflict(&s, &change, &c).await.unwrap());
+    let choice = arbor_domain::conflict::WholeChoice::Right;
+    t.execute(Action::ResolveFile(file, choice)).await.unwrap();
+    t.f.write("retry.rs.orig", "left by a merge tool\n");
+    let r = t.execute(Action::Integrate(Integration::Continue)).await;
+    assert!(r.unwrap().verified);
+    assert!(t.f.root.join("retry.rs.orig").exists());
+}
+
+/// As after `git checkout MAIN`. Git looks for settings under that name.
+#[tokio::test]
+async fn a_branch_that_head_spells_differently_keeps_its_upstream() {
+    use arbor_app::operations::Transfer;
+    let f = plain(&[("file", "base\n")]);
+    if !f.root.join("FILE").exists() {
+        return;
+    }
+    let server = f.home().join("server.git");
+    let url = server.to_str().unwrap();
+    f.git(&["init", "--bare", "-b", "main", url]);
+    f.git(&["remote", "add", "origin", url]);
+    f.git(&["push", "-u", "origin", "main"]);
+    f.git(&["switch", "-c", "other"]);
+    f.git(&["checkout", "MAIN"]);
+    f.git(&["commit", "--allow-empty", "-m", "Next"]);
+    let t = Test::new(f);
+    let s = t.snapshot().await;
+    assert_eq!(s.status.upstream.as_deref(), Some(&b"origin/main"[..]));
+    assert_eq!(s.status.divergence, Some((1, 0)));
+    let c = Cancellation::default();
+    let plan = t.git.prepare(&s, Transfer::Push, "origin", &c).await;
+    let r = t.execute(Action::Transfer(plan.unwrap())).await;
+    assert!(r.unwrap().verified);
+}
+
+#[tokio::test]
+async fn remotes_that_differ_only_by_letter_case_are_refused() {
+    use arbor_app::operations::{ReferenceEdit, Remote};
+    let f = plain(&[("file", "base\n")]);
+    if !f.root.join("FILE").exists() {
+        return;
+    }
+    let server = f.home().join("server.git");
+    let url = server.to_str().unwrap();
+    f.git(&["init", "--bare", url]);
+    f.git(&["remote", "add", "origin", url]);
+    for fetched in [false, true] {
+        if fetched {
+            f.git(&["push", "origin", "main"]);
+        }
+        let origin = Remote {
+            name: "origin".into(),
+            fetch: url.into(),
+            push: None,
+        };
+        let repo = Arc::new(inspect(&f.root).unwrap());
+        let git = Runner::isolated(f.home()).unwrap();
+        let db = Arc::new(Database::open(&f.home().join("store")).unwrap());
+        for edit in [
+            ReferenceEdit::RemoteAdd("Origin".into(), url.into()),
+            ReferenceEdit::RemoteRename(origin, "Origin".into()),
+        ] {
+            let c = Cancellation::default();
+            let s = Arc::new(git.snapshot(repo.clone(), &c).await.unwrap());
+            let plan = Plan::new(s, Action::Reference(edit));
+            let error = git.execute(plan, db.clone()).await.unwrap_err();
+            assert!(error.to_string().contains("ignores letter case"), "{error}");
+        }
+        assert_eq!(f.git(&["remote"]), b"origin\n");
+    }
+}
+
+/// Git carries an edit over to the new name. A resolution can need more files
+/// than the conflicting one.
+#[tokio::test]
+async fn a_rebase_is_confirmed_across_renames_and_wider_resolutions() {
+    let body = "1\n2\n3\n4\n5\n6\n7\n8\n";
+    for case in [
+        "base renames",
+        "topic renames",
+        "swapped",
+        "folded",
+        "resolved",
+    ] {
+        let f = plain(&[("src/a.rs", body), ("other", "base\n")]);
+        f.git(&["switch", "-c", "topic"]);
+        let edited = body.replace("2\n", "two\n");
+        match case {
+            "topic renames" => {
+                f.git(&["mv", "src/a.rs", "src/b.rs"]);
+                f.git(&["commit", "-m", "Move"]);
+            }
+            "swapped" => {
+                f.git(&["mv", "src/a.rs", "src/b.rs"]);
+                f.git(&["commit", "-m", "Move"]);
+                f.write("src/b.rs", &edited);
+                f.git(&["commit", "-am", "Edit"]);
+            }
+            _ => {
+                f.write("src/a.rs", &edited);
+                f.git(&["commit", "-am", "Edit"]);
+                f.write("src/a.rs", edited.replace("7\n", "seven\n"));
+                f.git(&["commit", "-am", "More"]);
+            }
+        }
+        f.git(&["switch", "main"]);
+        match case {
+            "base renames" | "folded" => {
+                f.git(&["mv", "src/a.rs", "src/new.rs"]);
+            }
+            "topic renames" => f.write("src/a.rs", body.replace("8\n", "eight\n")),
+            "resolved" => f.write("src/a.rs", body.replace("2\n", "zwei\n")),
+            _ => f.write("other", "main\n"),
+        }
+        f.git(&["commit", "-am", "Main"]);
+        f.git(&["switch", "topic"]);
+        let t = planned(f);
+        let c = Cancellation::default();
+        let s = t.snapshot().await;
+        let mut series = t.git.series(&s, &commit_id(&t, "main"), &c).await.unwrap();
+        match case {
+            "swapped" => series.steps.swap(0, 1),
+            "folded" => series.steps[1].verb = arbor_domain::rebase::Verb::Fixup,
+            _ => {}
+        }
+        let mut r = t.execute(Action::Rebase(series)).await.unwrap();
+        if case == "resolved" {
+            assert!(r.paused);
+            t.f.write("src/a.rs", &edited);
+            t.f.write("src/helper.rs", "needed by the resolution\n");
+            t.f.git(&["add", "src"]);
+            r = t
+                .execute(Action::Integrate(Integration::Continue))
+                .await
+                .unwrap();
+        }
+        assert!(r.verified && !r.paused, "{case}: {}", r.summary);
+        assert_eq!(t.db.activity(&t.repo).unwrap()[0].phase, "Applied");
+    }
+}
+
+/// The user approved one tree for each resolution. That has to outlast another
+/// pause, and nothing may change the commit afterwards.
+#[tokio::test]
+async fn a_rebase_compares_each_resolution_with_the_files_that_were_approved() {
+    for tampered in [false, true] {
+        let f = plain(&[("one", "base\n"), ("two", "base\n")]);
+        f.git(&["switch", "-c", "topic"]);
+        for name in ["one", "two"] {
+            f.write(name, "topic\n");
+            f.git(&["commit", "-am", name]);
+        }
+        f.git(&["switch", "main"]);
+        f.write("one", "main\n");
+        f.write("two", "main\n");
+        f.git(&["commit", "-am", "Main"]);
+        f.git(&["switch", "topic"]);
+        let t = planned(f);
+        let c = Cancellation::default();
+        let s = t.snapshot().await;
+        let series = t.git.series(&s, &commit_id(&t, "main"), &c).await.unwrap();
+        assert!(t.execute(Action::Rebase(series)).await.unwrap().paused);
+        // Another file than Git expects, so only the approval explains it.
+        t.f.write("one", "both\n");
+        t.f.write("helper", "needed by one\n");
+        t.f.git(&["add", "one", "helper"]);
+        let r = t.execute(Action::Integrate(Integration::Continue)).await;
+        assert!(r.unwrap().paused);
+        if tampered {
+            // Runs once Git has finished, and keeps message and author.
+            let hook = t.f.root.join(".git/hooks/post-rewrite");
+            fs::create_dir_all(hook.parent().unwrap()).unwrap();
+            let script = "#!/bin/sh\nrm \"$0\"\necho hook > two\ngit add two\ngit commit --quiet --amend --no-edit\n";
+            fs::write(&hook, script).unwrap();
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        t.f.write("two", "both\n");
+        t.f.git(&["add", "two"]);
+        let r = t.execute(Action::Integrate(Integration::Continue)).await;
+        if tampered {
+            let error = r.unwrap_err().to_string();
+            assert!(error.contains("differs from the staged files"), "{error}");
+        } else {
+            assert!(r.unwrap().verified);
+            let log = t.db.activity(&t.repo).unwrap();
+            let rows = &log[0].replay.as_ref().unwrap().rows;
+            let commits: Vec<_> = rows.iter().map(|row| row.rewritten.clone()).collect();
+            let expected = ["HEAD~1", "HEAD"].map(|rev| Some(commit_id(&t, rev)));
+            assert_eq!(commits, expected);
+        }
+    }
+}
+
+/// Git moves only the recorded commit. The folder follows with a separate
+/// command, so it always looks changed after such a step.
+#[tokio::test]
+async fn a_moved_submodule_blocks_neither_abort_nor_a_finished_rebase() {
+    for (step, conflict) in [("rebase", false), ("rebase", true), ("merge", true)] {
+        let f = plain(&[("file", "base\n")]);
+        let library = f.home().join("library");
+        let path = library.to_str().unwrap();
+        f.git(&["init", "-b", "main", path]);
+        let commit = |title: &str| {
+            let name = "user.name=Library";
+            let mail = "user.email=library@example.invalid";
+            let args = ["-C", path, "-c", name, "-c", mail, "commit"];
+            f.git(&[&args[..], &["--allow-empty", "-m", title]].concat());
+        };
+        commit("First");
+        let allow = ["-c", "protocol.file.allow=always"];
+        f.git(&[&allow[..], &["submodule", "add", path, "lib"]].concat());
+        f.git(&["commit", "-m", "Add library"]);
+        f.git(&["switch", "-c", "topic"]);
+        f.write("topic", "1\n");
+        f.write("file", if conflict { "topic\n" } else { "base\n" });
+        f.git(&["add", "."]);
+        f.git(&["commit", "-m", "Topic"]);
+        f.git(&["switch", "main"]);
+        commit("Second");
+        let lib = f.root.join("lib");
+        let lib = lib.to_str().unwrap();
+        let first = f.git(&["-C", lib, "rev-parse", "HEAD"]);
+        let first = String::from_utf8(first).unwrap();
+        f.git(
+            &[
+                &["-C", lib],
+                &allow[..],
+                &["pull", "--quiet", "origin", "main"],
+            ]
+            .concat(),
+        );
+        f.write("file", if conflict { "main\n" } else { "base\n" });
+        f.git(&["commit", "-am", "Move library"]);
+        f.git(&["switch", "topic"]);
+        f.git(&["-C", lib, "checkout", "--quiet", first.trim()]);
+        let t = planned(f);
+        let c = Cancellation::default();
+        let main = commit_id(&t, "main");
+        let start = if step == "rebase" {
+            let s = t.snapshot().await;
+            Action::Rebase(t.git.series(&s, &main, &c).await.unwrap())
+        } else {
+            t.merge(&main, "Merge main").await
+        };
+        let r = t.execute(start).await.unwrap();
+        assert_eq!(r.paused, conflict, "{}", r.summary);
+        if conflict {
+            t.f.write("file", "both\n");
+            t.f.git(&["add", "file"]);
+            let r = t.execute(Action::Integrate(Integration::Abort)).await;
+            assert!(r.unwrap().verified, "{step}");
+        }
+        let log = t.f.git(&["log", "-1", "--format=%s"]);
+        assert_eq!(log, b"Topic\n");
+        let phase = t.db.activity(&t.repo).unwrap()[0].phase.clone();
+        assert_eq!(phase, "Applied");
+    }
+}
+
+/// Git passes on what a pre-push hook prints.
+#[tokio::test]
+async fn a_push_is_judged_by_its_result_not_by_the_output_of_a_hook() {
+    use arbor_app::operations::Transfer;
+    let f = plain(&[("file", "base\n")]);
+    let server = f.home().join("server.git");
+    let url = server.to_str().unwrap();
+    f.git(&["init", "--bare", url]);
+    f.git(&["remote", "add", "origin", url]);
+    let hook = f.root.join(".git/hooks/pre-push");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    let t = Test::new(f);
+    for (kind, script, reason) in [
+        (Transfer::Publish, "printf 'M\\tfile\\n \\tnoise\\n'", None),
+        (Transfer::Push, "head -c 3000000 /dev/zero", None),
+        (
+            Transfer::Push,
+            "head -c 200000 /dev/zero >&2; exit 1",
+            Some("pre-push hook"),
+        ),
+    ] {
+        fs::write(&hook, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        t.f.git(&["commit", "--allow-empty", "-m", "Next"]);
+        let s = t.snapshot().await;
+        let c = Cancellation::default();
+        let plan = t.git.prepare(&s, kind, "origin", &c).await.unwrap();
+        let r = t.execute(Action::Transfer(plan)).await;
+        match reason {
+            None => assert!(r.unwrap().verified, "{script}"),
+            Some(reason) => {
+                let error = r.unwrap_err().to_string();
+                assert!(error.contains(reason), "{error}");
+            }
+        }
+    }
+}
+
+/// Refused, but the branch on the server is not what it was. That needs a look.
+#[tokio::test]
+async fn a_refused_push_stays_uncertain_if_the_remote_changed_meanwhile() {
+    use arbor_app::operations::Transfer;
+    let f = plain(&[("file", "base\n")]);
+    let server = f.home().join("server.git");
+    let url = server.to_str().unwrap();
+    f.git(&["init", "--bare", url]);
+    f.git(&["remote", "add", "origin", url]);
+    f.git(&["push", "-u", "origin", "main"]);
+    f.git(&["push", url, "main:refs/heads/other"]);
+    f.git(&["commit", "--allow-empty", "-m", "Next"]);
+    let hook = f.root.join(".git/hooks/pre-push");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    let script = format!(
+        "#!/bin/sh\nunset GIT_DIR\ncd '{url}' || exit 1\nnew=$(git -c user.name=Peer -c user.email=peer@example.invalid commit-tree -p main -m Peer 'main^{{tree}}')\ngit update-ref refs/heads/main \"$new\"\nexit 1\n"
+    );
+    fs::write(&hook, script).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let t = Test::new(f);
+    let s = t.snapshot().await;
+    let c = Cancellation::default();
+    let plan = t.git.prepare(&s, Transfer::Push, "origin", &c).await;
+    let r = t.execute(Action::Transfer(plan.unwrap())).await;
+    let error = r.unwrap_err().to_string();
+    assert!(error.contains("Verify Remote"), "{error}");
+    let phase = t.db.activity(&t.repo).unwrap()[0].phase.clone();
+    assert_eq!(phase, "Uncertain");
+}
+
+#[tokio::test]
+async fn worktrees_follow_the_letter_case_rules_for_branches() {
+    use arbor_app::operations::TreeAction::{Attach, Remove};
+    use arbor_app::store::{Local, Store};
+    let f = plain(&[("file", "base\n")]);
+    if !f.root.join("FILE").exists() {
+        return;
+    }
+    f.git(&["branch", "used"]);
+    let t = Test::new(f);
+    let c = Cancellation::default();
+    let home = t.f.home().canonicalize().unwrap();
+    // HEAD of that worktree keeps the other spelling.
+    let path = home.join("tree");
+    t.f.git(&["worktree", "add", path.to_str().unwrap(), "USED"]);
+    let other = Arc::new(inspect(&path).unwrap());
+    t.db.library(Local::Remember(other, true)).unwrap();
+    let trees = t.git.trees(&t.repo, &c).await.unwrap();
+    let tree = trees.into_iter().find(|tree| tree.path == path).unwrap();
+    let r = t.execute(Action::Tree(Remove(tree))).await;
+    assert!(r.unwrap().verified && !path.exists());
+    // Someone else's pair of branches.
+    t.f.git(&["branch", "topic"]);
+    t.f.git(&["pack-refs", "--all"]);
+    t.f.git(&["update-ref", "refs/heads/Topic", "main"]);
+    let tip = commit_id(&t, "main");
+    let attach = Attach(home.join("second"), "topic".into(), tip);
+    let error = t.execute(Action::Tree(attach)).await.unwrap_err();
+    assert!(error.to_string().contains("only by letter case"), "{error}");
+}
+
+#[tokio::test]
+async fn checking_out_a_remote_branch_keeps_a_detached_commit() {
+    let f = plain(&[("file", "base\n")]);
+    f.git(&["update-ref", "refs/remotes/origin/work", "main"]);
+    let mapping = "+refs/heads/*:refs/remotes/origin/*";
+    f.git(&["config", "remote.origin.fetch", mapping]);
+    f.git(&[
+        "config",
+        "remote.origin.url",
+        "https://example.invalid/work.git",
+    ]);
+    f.git(&["checkout", "--detach"]);
+    f.git(&["commit", "--allow-empty", "-m", "Only here"]);
+    let t = Test::new(f);
+    let left = commit_id(&t, "HEAD");
+    let track = Action::Track {
+        local: "work".into(),
+        upstream: "origin/work".into(),
+        tip: commit_id(&t, "main"),
+        checkout: true,
+    };
+    let r = t.execute(track).await.unwrap();
+    assert!(r.summary.contains(left.short()), "{}", r.summary);
+    let kept = t.db.archives(&t.repo).unwrap();
+    assert!(kept.iter().any(|a| a.oid.as_ref() == Some(&left)));
+}
+
+/// `lib` is a submodule on main and an ordinary file on topic, or the reverse.
+/// Git deletes the folder of a submodule to put a file there.
+fn module_and_file(module_on_main: bool) -> Fixture {
+    let f = plain(&[("file", "base\n")]);
+    let library = f.home().join("library");
+    let path = library.to_str().unwrap();
+    f.git(&["init", "-b", "main", path]);
+    let user = ["-c", "user.name=Library", "-c"];
+    let mail = "user.email=library@example.invalid";
+    let args = [&["-C", path], &user[..], &[mail, "commit"]].concat();
+    f.git(&[&args[..], &["--allow-empty", "-m", "First"]].concat());
+    let allow = ["-c", "protocol.file.allow=always", "submodule"];
+    let add = |place: &str| {
+        f.git(&["switch", place]);
+        f.git(&[&allow[..], &["add", path, "lib"]].concat());
+        f.write("file", format!("{place}\n"));
+        f.git(&["add", "."]);
+        f.git(&["commit", "-m", "Module"]);
+    };
+    f.git(&["branch", "topic"]);
+    let (module, file) = if module_on_main {
+        ("main", "topic")
+    } else {
+        ("topic", "main")
+    };
+    add(module);
+    fs::remove_dir_all(f.root.join("lib")).unwrap();
+    f.git(&["switch", "--force", file]);
+    let _ = fs::remove_dir_all(f.root.join("lib"));
+    f.write("lib", "plain\n");
+    f.write("file", format!("{file}\n"));
+    f.git(&["add", "."]);
+    f.git(&["commit", "-m", "File"]);
+    f
+}
+fn fill_module(f: &Fixture) {
+    let allow = ["-c", "protocol.file.allow=always", "submodule"];
+    f.git(&[&allow[..], &["update", "--init", "--quiet"]].concat());
+    f.write("lib/mine", "only here\n");
+}
+
+#[tokio::test]
+async fn nothing_replaces_the_folder_of_a_filled_submodule() {
+    for step in ["switch", "branch", "merge", "pick", "rebase"] {
+        let f = module_and_file(true);
+        // Arbor does not rebase main itself.
+        f.git(&["switch", "-c", "work", "main"]);
+        fill_module(&f);
+        let t = planned(f);
+        let topic = commit_id(&t, "topic");
+        let c = Cancellation::default();
+        let error = match step {
+            "switch" => {
+                let branch = "topic".into();
+                t.execute(Action::Switch { branch, tip: topic }).await
+            }
+            "branch" => {
+                let name = "new".into();
+                let start = Some(topic);
+                let switch = true;
+                t.execute(Action::Branch {
+                    name,
+                    start,
+                    switch,
+                })
+                .await
+            }
+            "merge" => t.execute(t.merge(&topic, "Merge").await).await,
+            "pick" => t.execute(t.change(ChangeKind::Pick, &topic).await).await,
+            _ => {
+                let s = t.snapshot().await;
+                let series = t.git.series(&s, &topic, &c).await.unwrap();
+                t.execute(Action::Rebase(series)).await
+            }
+        };
+        let kept = fs::read_to_string(t.f.root.join("lib/mine"));
+        assert_eq!(kept.unwrap(), "only here\n", "{step}");
+        // A conflict leaves the folder in place. Everything else is refused.
+        if let Err(error) = error {
+            assert!(
+                error.to_string().contains("is a submodule"),
+                "{step}: {error}"
+            );
+        } else {
+            assert_ne!(t.snapshot().await.operation, Operation::Idle, "{step}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn abort_keeps_work_where_a_submodule_and_a_file_trade_places() {
+    for step in ["merge", "cherry-pick", "rebase"] {
+        // The incoming commit brings the submodule. The user fills it.
+        let f = module_and_file(true);
+        f.git(&["switch", "topic"]);
+        let out = f.command().args([step, "main"]).output().unwrap();
+        assert!(!out.status.success());
+        let _ = fs::remove_file(f.root.join("lib"));
+        let library = f.home().join("library");
+        fs::create_dir_all(f.root.join("lib")).unwrap();
+        let from = library.to_str().unwrap();
+        let _ = f.command().args(["clone", from, "lib"]).output().unwrap();
+        f.write("lib/mine", "only here\n");
+        f.write("file", "both\n");
+        f.git(&["add", "file"]);
+        let t = Test::new(f);
+        let r = t.execute(Action::Integrate(Integration::Abort)).await;
+        let kept = fs::read_to_string(t.f.root.join("lib/mine"));
+        assert_eq!(kept.unwrap(), "only here\n", "{step}: {:?}", r.err());
+
+        // The incoming commit brings the file. The user edits it.
+        let f = module_and_file(false);
+        f.git(&["switch", "topic"]);
+        let _ = fs::remove_dir_all(f.root.join("lib"));
+        fs::create_dir(f.root.join("lib")).unwrap();
+        let out = f.command().args([step, "main"]).output().unwrap();
+        assert!(!out.status.success());
+        let place = f.root.join("lib");
+        if place.is_dir() {
+            continue;
+        }
+        fs::write(&place, "edited during the pause\n").unwrap();
+        f.write("file", "both\n");
+        f.git(&["add", "file", "lib"]);
+        let t = Test::new(f);
+        let r = t.execute(Action::Integrate(Integration::Abort)).await;
+        let saved = t.db.archives(&t.repo).unwrap();
+        let copied = saved.iter().any(|a| {
+            a.path.as_ref().is_some_and(|p| p.bytes() == b"lib")
+                && t.db.read_copy(&t.repo, a.id).unwrap() == b"edited during the pause\n"
+        });
+        let there = fs::read(&place).is_ok_and(|v| v == b"edited during the pause\n");
+        assert!(copied || there, "{step}: {:?}", r.map(|r| r.summary));
+    }
+}
+
+/// Git accepts the folder of a submodule that a step adds, and a conflict in
+/// the pointer alone changes no file.
+#[tokio::test]
+async fn abort_works_beside_a_new_submodule_and_a_conflict_in_its_pointer() {
+    let f = plain(&[("file", "base\n")]);
+    let library = f.home().join("library");
+    let path = library.to_str().unwrap();
+    f.git(&["init", "-b", "main", path]);
+    let commit = |f: &Fixture, at: &str, title: &str| {
+        let who = ["-c", "user.name=Library", "-c"];
+        let mail = "user.email=library@example.invalid";
+        let args = [&["-C", at], &who[..], &[mail, "commit"]].concat();
+        f.git(&[&args[..], &["--allow-empty", "--quiet", "-m", title]].concat());
+    };
+    commit(&f, path, "First");
+    f.git(&["switch", "-c", "topic"]);
+    f.write("file", "topic\n");
+    f.git(&["commit", "-am", "One"]);
+    let allow = ["-c", "protocol.file.allow=always", "submodule"];
+    f.git(&[&allow[..], &["add", path, "lib"]].concat());
+    f.git(&["commit", "-m", "Two adds the module"]);
+    f.git(&["switch", "main"]);
+    f.write("file", "main\n");
+    f.git(&["commit", "-am", "Main"]);
+    f.git(&["switch", "topic"]);
+    f.write("lib/mine", "only here\n");
+    let out = f.command().args(["rebase", "main"]).output().unwrap();
+    assert!(!out.status.success() && f.root.join("lib/mine").exists());
+    f.write("file", "both\n");
+    f.git(&["add", "file"]);
+    let t = Test::new(f);
+    let r = t.execute(Action::Integrate(Integration::Abort)).await;
+    if let Err(error) = &r {
+        // An untracked folder still has to be put aside by the user.
+        assert!(error.to_string().contains("untracked"), "{error}");
+        t.f.git(&["rebase", "--abort"]);
+    }
+    assert!(t.f.root.join("lib/mine").exists());
+
+    // Both sides move the pointer to unrelated commits.
+    let lib = t.f.root.join("lib");
+    let lib = lib.to_str().unwrap();
+    t.f.git(&["reset", "--hard", "--quiet"]);
+    t.f.git(&["-C", lib, "checkout", "--quiet", "--detach"]);
+    t.f.git(&["switch", "-c", "other"]);
+    for branch in ["topic", "other"] {
+        t.f.git(&["switch", branch]);
+        t.f.git(&["-C", lib, "checkout", "--quiet", "main"]);
+        t.f.git(&["-C", lib, "checkout", "--quiet", "--detach"]);
+        commit(&t.f, lib, branch);
+        t.f.git(&["commit", "-am", "Move the module"]);
+    }
+    let out = t.f.command().args(["merge", "topic"]).output().unwrap();
+    assert!(!out.status.success());
+    let r = t.execute(Action::Integrate(Integration::Abort)).await;
+    assert!(r.unwrap().verified);
+    assert!(t.f.root.join("lib/mine").exists());
+}
+
+fn library(f: &Fixture) -> String {
+    let path = f.home().join("library").to_str().unwrap().to_owned();
+    f.git(&["init", "-b", "main", &path]);
+    library_commit(f, &path, "First");
+    path
+}
+fn library_commit(f: &Fixture, at: &str, title: &str) {
+    let name = "user.name=Library";
+    let mail = "user.email=library@example.invalid";
+    f.git(&[
+        "-C",
+        at,
+        "-c",
+        name,
+        "-c",
+        mail,
+        "commit",
+        "--allow-empty",
+        "--quiet",
+        "-m",
+        title,
+    ]);
+}
+fn submodule(f: &Fixture, args: &[&str]) {
+    let allow = ["-c", "protocol.file.allow=always", "submodule", "--quiet"];
+    f.git(&[&allow[..], args].concat());
+}
+
+/// Git removes the submodule along with the folder above it, or because its
+/// name has other letters.
+#[tokio::test]
+async fn a_switch_keeps_a_submodule_below_a_folder_that_becomes_a_file() {
+    for (place, file) in [
+        ("vendor/lib", "vendor"),
+        ("lib", "LIB"),
+        ("vendor/lib", "VENDOR"),
+    ] {
+        let f = plain(&[("file", "base\n")]);
+        if file != file.to_lowercase() && !f.root.join("FILE").exists() {
+            continue;
+        }
+        f.git(&["switch", "-c", "topic"]);
+        f.write(file, "plain\n");
+        f.git(&["add", "."]);
+        f.git(&["commit", "-m", "File"]);
+        f.git(&["switch", "main"]);
+        let url = library(&f);
+        submodule(&f, &["add", &url, place]);
+        f.git(&["commit", "-m", "Module"]);
+        f.write(&format!("{place}/mine"), "only here\n");
+        let t = Test::new(f);
+        let tip = commit_id(&t, "topic");
+        let branch = "topic".into();
+        let error = t.execute(Action::Switch { branch, tip }).await.unwrap_err();
+        assert!(error.to_string().contains("is a submodule"), "{error}");
+        assert!(t.f.root.join(place).join("mine").exists(), "{file}");
+    }
+}
+
+/// The conflict names only the submodule. A later commit puts a file there.
+#[tokio::test]
+async fn skip_keeps_a_submodule_that_a_later_step_replaces() {
+    let f = plain(&[("file", "base\n")]);
+    let url = library(&f);
+    submodule(&f, &["add", &url, "lib"]);
+    f.git(&["commit", "-m", "Module"]);
+    let lib = f.root.join("lib").to_str().unwrap().to_owned();
+    f.git(&["-C", &lib, "checkout", "--quiet", "--detach"]);
+    f.git(&["branch", "topic"]);
+    for branch in ["main", "topic"] {
+        f.git(&["switch", branch]);
+        f.git(&["-C", &lib, "checkout", "--quiet", "main"]);
+        f.git(&["-C", &lib, "checkout", "--quiet", "--detach"]);
+        library_commit(&f, &lib, branch);
+        f.git(&["commit", "-am", branch]);
+    }
+    f.git(&["rm", "--quiet", "--force", "lib"]);
+    f.write("lib", "plain\n");
+    f.git(&["add", "lib"]);
+    f.git(&["commit", "-m", "File"]);
+    let rebase = f.command().args(["rebase", "main"]).output().unwrap();
+    assert!(!rebase.status.success());
+    let _ = fs::remove_file(f.root.join("lib"));
+    f.write("lib/mine", "only here\n");
+    let t = Test::new(f);
+    let r = t.execute(Action::Integrate(Integration::Skip)).await;
+    assert!(r.unwrap_err().to_string().contains("is a submodule"));
+    assert!(t.f.root.join("lib/mine").exists());
+}
+
+#[tokio::test]
+async fn abort_works_after_a_submodule_was_moved_or_filled_during_the_pause() {
+    // The incoming commit moves the submodule. Its old folder is left.
+    let f = plain(&[("file", "base\n")]);
+    let url = library(&f);
+    submodule(&f, &["add", &url, "lib"]);
+    f.git(&["commit", "-m", "Module"]);
+    f.git(&["switch", "-c", "topic"]);
+    fs::create_dir(f.root.join("libs")).unwrap();
+    f.git(&["mv", "lib", "libs/lib"]);
+    f.write("file", "topic\n");
+    f.git(&["commit", "-am", "Move"]);
+    f.git(&["switch", "main"]);
+    submodule(&f, &["update", "--init"]);
+    let _ = fs::remove_dir_all(f.root.join("libs"));
+    f.write("file", "main\n");
+    f.git(&["commit", "-am", "Main"]);
+    let t = Test::new(f);
+    let topic = commit_id(&t, "topic");
+    let merge = t.merge(&topic, "Merge").await;
+    assert!(t.execute(merge).await.unwrap().paused);
+    let r = t.execute(Action::Integrate(Integration::Abort)).await;
+    assert!(r.unwrap().verified);
+
+    // The new base adds the submodule. The user fills it to build.
+    let f = plain(&[("file", "base\n")]);
+    let url = library(&f);
+    f.git(&["switch", "-c", "topic"]);
+    f.write("file", "topic\n");
+    f.git(&["commit", "-am", "Topic"]);
+    f.git(&["switch", "main"]);
+    submodule(&f, &["add", &url, "lib"]);
+    f.write("file", "main\n");
+    f.git(&["commit", "-am", "Module"]);
+    f.git(&["switch", "topic"]);
+    fs::remove_dir_all(f.root.join("lib")).unwrap();
+    let t = planned(f);
+    let c = Cancellation::default();
+    let s = t.snapshot().await;
+    let series = t.git.series(&s, &commit_id(&t, "main"), &c).await.unwrap();
+    assert!(t.execute(Action::Rebase(series)).await.unwrap().paused);
+    submodule(&t.f, &["update", "--init"]);
+    let r = t.execute(Action::Integrate(Integration::Abort)).await;
+    assert!(r.unwrap().verified);
+    assert!(t.f.root.join("lib/.git").exists());
 }

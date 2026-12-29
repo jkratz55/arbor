@@ -588,9 +588,14 @@ pub(super) fn rebase_stop(
     let branch =
         read("head-name")?.and_then(|v| v.trim_ascii().strip_prefix(b"refs/heads/").map(Vec::from));
     let commands = |data: Vec<u8>| {
-        data.split(|b| *b == b'\n')
+        let mut rows: Vec<_> = data
+            .split(|b| *b == b'\n')
             .map(<[u8]>::trim_ascii)
             .filter(|v| !v.is_empty() && !v.starts_with(b"#"))
+            .collect();
+        // A step that Git tried several times is listed as often.
+        rows.dedup();
+        rows.into_iter()
             .take(101)
             .map(|row| {
                 let mut fields = row
@@ -800,6 +805,40 @@ exec /usr/bin/git "$@"
         std::fs::write(f.home().join("fast"), []).unwrap();
         assert!(!git.status(&repo, &token).await.unwrap().0.untracked_unknown);
         assert_eq!(walks(), b"walk\nwalk\nwalk\n");
+    }
+
+    /// Every later read would be as slow, so this one must be able to finish.
+    #[tokio::test]
+    async fn a_refresh_may_take_longer_than_a_read() {
+        use arbor_app::{GitRead, Query};
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new("sha1");
+        let filter = f.home().join("clean.sh");
+        let script = "#!/bin/sh\n[ -e \"$HOME/slow\" ] && sleep 0.5\ncat\n";
+        std::fs::write(&filter, script).unwrap();
+        std::fs::set_permissions(&filter, std::fs::Permissions::from_mode(0o755)).unwrap();
+        f.git(&["config", "filter.big.clean", filter.to_str().unwrap()]);
+        f.write(".gitattributes", "*.big filter=big\n");
+        for i in 0..8 {
+            f.write(&format!("{i}.big"), format!("contents {i}\n"));
+        }
+        f.git(&["add", "."]);
+        f.git(&["commit", "-m", "Base"]);
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(5000);
+        for i in 0..8 {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(f.root.join(format!("{i}.big")));
+            file.unwrap().set_modified(old).unwrap();
+        }
+        std::fs::write(f.home().join("slow"), []).unwrap();
+        let mut git = Runner::isolated(f.home()).unwrap();
+        git.limits.scan = std::time::Duration::from_secs(2);
+        let repo = std::sync::Arc::new(inspect(&f.root).unwrap());
+        let read = |query| GitRead::read(&git, query, Cancellation::default());
+        assert!(read(Query::Status(repo.clone())).await.is_err());
+        read(Query::Rescan(repo.clone(), true)).await.unwrap();
+        read(Query::Status(repo)).await.unwrap();
     }
 
     #[test]

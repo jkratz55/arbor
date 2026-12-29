@@ -70,15 +70,57 @@ impl std::error::Error for RefBlocked {}
 
 /// Another fetch holds the name, or this disk cannot tell two branches apart.
 #[derive(Debug)]
-pub(crate) struct RefTaken;
+pub(crate) struct RefTaken {
+    /// The lock file of another process is there.
+    pub busy: bool,
+}
 impl std::fmt::Display for RefTaken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "Git could not update a tracking branch. Another fetch may be running. Try again when it finishes.",
-        )
+        f.write_str(if self.busy {
+            "Git could not update a tracking branch. Another fetch may be running. Try again when it finishes."
+        } else {
+            "Git could not update a tracking branch. Another fetch may have changed it, or an older tracking branch has the same letters. Refresh and check the remote branches before trying again."
+        })
     }
 }
 impl std::error::Error for RefTaken {}
+
+/// Git had an answer from the server and ended by itself. The reason is the
+/// server's or Git's own, from the machine-readable report.
+#[derive(Debug)]
+pub(crate) struct PushRefused {
+    pub reason: Option<String>,
+}
+impl std::fmt::Display for PushRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Git could not send this update.")
+    }
+}
+impl std::error::Error for PushRefused {}
+/// The flag, `from:to` and summary of each result in a push report. A hook can
+/// print there as well.
+pub(crate) fn push_results(report: &[u8]) -> impl Iterator<Item = (u8, &[u8], &[u8])> {
+    report.split(|b| *b == b'\n').filter_map(|row| {
+        let mut fields = row.split(|b| *b == b'\t');
+        let ([flag], refs, summary) = (fields.next()?, fields.next()?, fields.next()?) else {
+            return None;
+        };
+        let (_, to) = refs.split_at_checked(refs.iter().position(|b| *b == b':')? + 1)?;
+        (b" +-*!=".contains(flag) && to.starts_with(b"refs/") && fields.next().is_none())
+            .then_some((*flag, refs, summary))
+    })
+}
+impl PushRefused {
+    fn find(report: &[u8]) -> Self {
+        let reason = push_results(report)
+            .find(|(flag, ..)| *flag == b'!')
+            .map(|(.., text)| {
+                let text = arbor_domain::display_bytes(text.trim_ascii());
+                text.chars().take(160).collect()
+            });
+        Self { reason }
+    }
+}
 
 /// Every read can be canceled. These only bound one nobody is watching.
 #[derive(Clone, Copy)]
@@ -96,13 +138,16 @@ impl Limits {
             Some("ls-remote") if word(1) != Some("--get-url") => self.network,
             Some(
                 "status" | "ls-files" | "log" | "rev-list" | "blame" | "merge-tree" | "diff"
-                | "diff-tree" | "hash-object",
+                | "diff-tree" | "hash-object" | "checkout-index",
             ) => self.scan,
             _ => self.local,
         }
     }
 }
 pub(crate) const MIB: usize = 1024 * 1024;
+/// How much of Git's standard error is kept.
+pub(crate) const DIAGNOSTICS: usize = 64 * 1024;
+const LAST_DIAGNOSTICS: usize = 8 * 1024;
 pub(crate) struct Output {
     pub bytes: Vec<u8>,
     pub code: Option<i32>,
@@ -116,15 +161,21 @@ impl Output {
             if let Some(blocked) = RefBlocked::find(&hint) {
                 return Err(blocked.into());
             }
-            if [
-                "cannot lock ref 'refs/remotes/",
-                "cannot update the ref 'refs/remotes/",
-                "couldn't set 'refs/remotes/",
-            ]
-            .iter()
-            .any(|text| hint.contains(text))
+            if hint.contains("error: failed to push some refs to ") {
+                return Err(PushRefused::find(&self.bytes).into());
+            }
+            let denied = hint.contains("Permission denied");
+            if !denied
+                && [
+                    "cannot lock ref 'refs/remotes/",
+                    "cannot update the ref 'refs/remotes/",
+                    "couldn't set 'refs/remotes/",
+                ]
+                .iter()
+                .any(|text| hint.contains(text))
             {
-                return Err(RefTaken.into());
+                let busy = hint.contains(".lock': File exists");
+                return Err(RefTaken { busy }.into());
             }
             let cause = if hint.contains("dubious ownership") {
                 "Repository ownership is unsafe. Check ownership before opening."
@@ -215,6 +266,8 @@ pub struct Runner {
     leases: Vec<Arc<Lease>>,
     pub(crate) isolated: bool,
     /// Let a read save the file times it checked, like git status by itself.
+    /// That can take as long as reading every file, so it has no time limit
+    /// and leaves the places for ordinary reads alone. It can be canceled.
     pub(crate) saves_times: bool,
 }
 
@@ -314,6 +367,9 @@ enum WorkingDirectory<'a> {
 
 enum Destination<'a> {
     Buffered(usize),
+    /// Standard error. Git says why it failed at the end, perhaps after a long
+    /// log of a hook, so the last part is kept as well.
+    Diagnostics,
     // Named fetch and push commands need the effective URL separately.
     Transfer(usize, &'a str),
     Streaming(usize, Consumer<'a>),
@@ -417,7 +473,9 @@ async fn drain(
     let mut truncated = false;
     let mut remaining = match output {
         Destination::Buffered(n) | Destination::Transfer(n, _) | Destination::Streaming(n, _) => n,
+        Destination::Diagnostics => DIAGNOSTICS - LAST_DIAGNOSTICS,
     };
+    let mut last = Vec::new();
     loop {
         let n = tokio::select! { biased;
             n = reader.read(&mut buf) => n?,
@@ -441,6 +499,12 @@ async fn drain(
             Destination::Buffered(_) | Destination::Transfer(..) => {
                 bytes.extend_from_slice(&buf[..take])
             }
+            Destination::Diagnostics => {
+                bytes.extend_from_slice(&buf[..take]);
+                last.extend_from_slice(&buf[take..n]);
+                let extra = last.len().saturating_sub(LAST_DIAGNOSTICS);
+                last.drain(..extra);
+            }
             Destination::Streaming(_, consumer) if take > 0 => {
                 consumer(&buf[..take]).map_err(std::io::Error::other)?
             }
@@ -448,6 +512,7 @@ async fn drain(
         }
         truncated |= take != n;
     }
+    bytes.append(&mut last);
     Ok((bytes, truncated))
 }
 
@@ -779,7 +844,7 @@ impl Runner {
     ) -> Result<Output> {
         // A read can fan out to several Git helpers. Preserve a fourth
         // child slot for a foreground transaction, including revalidation.
-        let _background = if read_only && self.leases.is_empty() {
+        let _background = if read_only && !self.saves_times && self.leases.is_empty() {
             Some(tokio::select! {biased;
                 _=token.wait()=>bail!("Canceled"),
                 permit=self.background.acquire()=>permit?,
@@ -789,7 +854,7 @@ impl Runner {
         };
         // A fetch or a hook can run for minutes. Never let those hold back
         // status and diffs in other windows.
-        let slots = if read_only {
+        let slots = if read_only && !self.saves_times {
             &self.slots
         } else {
             &self.writers
@@ -1111,19 +1176,14 @@ impl Runner {
             tokio::try_join!(
                 send,
                 drain(stdout, output, None, finished.clone()),
-                drain(
-                    stderr,
-                    Destination::Buffered(65536),
-                    progress,
-                    finished.clone()
-                ),
+                drain(stderr, Destination::Diagnostics, progress, finished.clone()),
                 wait
             )
         });
         let outcome = tokio::select! {
             output=&mut io=>Some(output),
             _=token.wait()=>None,
-            _=tokio::time::sleep(self.limits.of(words)),if read_only=>None,
+            _=tokio::time::sleep(self.limits.of(words)),if read_only && !self.saves_times=>None,
         };
         if let Some(Ok((refused, (bytes, truncated), (diagnostics, _), status))) = outcome {
             writer.reaped();

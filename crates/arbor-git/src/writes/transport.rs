@@ -8,6 +8,24 @@ use arbor_app::operations::{
 fn mapping(remote: &str) -> String {
     format!("+refs/heads/*:refs/remotes/{remote}/*")
 }
+/// The server refused a push, or a hook here did, and nothing changed there.
+#[derive(Debug)]
+pub(super) struct NotSent(Option<String>);
+impl std::fmt::Display for NotSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Some(reason) => write!(
+                f,
+                "The push was refused: {reason}\nThe remote is unchanged. Fix the cause, then push again."
+            ),
+            None => f.write_str(
+                "Git stopped this push before sending anything, usually because the pre-push hook refused it. The remote is unchanged. Run the hook in a terminal to see why, then push again.",
+            ),
+        }
+    }
+}
+impl std::error::Error for NotSent {}
+
 /// Branches which a disk that ignores letter case cannot store next to an
 /// earlier one, either as the same file or as a file and a folder.
 fn overlapping(names: &[&str]) -> Vec<(String, String)> {
@@ -398,6 +416,31 @@ impl Runner {
     }
 }
 impl Transaction<'_> {
+    /// Push one ref. If Git was refused and the server still has what it had
+    /// before, the outcome is known, and nothing needs to be verified later.
+    async fn push_ref(
+        &self,
+        url: &str,
+        args: &[&str],
+        dest: &str,
+        before: Option<&Oid>,
+    ) -> Result<Vec<u8>> {
+        let error = match self.send_to(url, args).await {
+            Ok(report) => return Ok(report),
+            Err(error) => error,
+        };
+        let Some(refused) = error.downcast_ref::<crate::runner::PushRefused>() else {
+            return Err(error);
+        };
+        let now = self
+            .git
+            .remote_id(self.root(), url, dest, &self.token)
+            .await;
+        if now.is_ok_and(|now| now.as_ref() == before) {
+            return Err(NotSent(refused.reason.clone()).into());
+        }
+        Err(error)
+    }
     async fn send_to(&self, url: &str, args: &[&str]) -> Result<Vec<u8>> {
         verify(&self.plan.expected.repo)?;
         self.git
@@ -511,6 +554,47 @@ impl Transaction<'_> {
         let skipped = overlapping(&names);
         (!skipped.is_empty()).then_some(skipped)
     }
+    /// Without any error Git can store a new branch in a folder that another
+    /// one spelled differently. It then goes by a name the server lacks.
+    async fn misfiled(
+        &self,
+        p: &RemotePlan,
+        refs: &[arbor_domain::history::Reference],
+    ) -> Result<String> {
+        if !self.folds_refs().await? {
+            return Ok(String::new());
+        }
+        // Git lists what it just fetched here, as the server spells it.
+        let list = self.plan.expected.repo.git_dir.canonical.join("FETCH_HEAD");
+        let Ok(list) = std::fs::read(list) else {
+            return Ok(String::new());
+        };
+        let prefix = format!("refs/remotes/{}/", p.remote);
+        let mut wrong = list.split(|b| *b == b'\n').filter_map(|row| {
+            let row = row
+                .split(|b| *b == b'\t')
+                .nth(2)?
+                .strip_prefix(b"branch '")?;
+            let end = row.windows(5).position(|w| w == b"' of ")?;
+            let full = [prefix.as_bytes(), &row[..end]].concat();
+            if refs.iter().any(|r| r.name == full) {
+                return None;
+            }
+            let stored = refs.iter().find(|r| crate::aliases::same(&r.name, &full))?;
+            let shown = |name: &[u8]| arbor_domain::display_bytes(&name[prefix.len()..]);
+            Some((shown(&full), shown(&stored.name)))
+        });
+        let Some((name, stored)) = wrong.next() else {
+            return Ok(String::new());
+        };
+        let more = match wrong.count() {
+            0 => String::new(),
+            n => format!(" (and {n} more like it)"),
+        };
+        Ok(format!(
+            ". This disk ignores letter case and lists {name} as {stored}{more}. Pull and Push cannot use it. Rename the branch on the server, or clone to a case-sensitive volume"
+        ))
+    }
     pub(super) async fn transfer(&mut self, p: &RemotePlan) -> Result<String> {
         let mut left_out = String::new();
         let summary = Box::pin(self.transfer_steps(p, &mut left_out)).await?;
@@ -575,6 +659,7 @@ impl Transaction<'_> {
                 now.status.head == s.status.head && now.index == s.index,
                 "Checkout changed during fetch."
             );
+            left_out.push_str(&self.misfiled(p, &now.refs).await?);
             if p.kind == Transfer::Fetch {
                 return Ok(format!("Fetched {}", p.remote));
             }
@@ -633,6 +718,7 @@ impl Transaction<'_> {
             self.git
                 .check_blobs(&now, Some(old), &target.tip, &self.token)
                 .await?;
+            self.keep_modules(&target.tip).await?;
             self.protect_tip(old).await?;
             self.verify_backups(&self.token).await?;
             ensure!(
@@ -671,6 +757,11 @@ impl Transaction<'_> {
             .as_ref()
             .and_then(Head::oid)
             .context("Missing local commit")?;
+        if p.kind == Transfer::Publish {
+            // The tracking branch would get another name than the server's.
+            let tracking = format!("refs/remotes/{}/{}", p.remote, p.target);
+            self.ensure_own_spelling(&tracking).await?;
+        }
         let before = self.observe_remote(p).await?;
         if p.kind == Transfer::Push && before != p.previous {
             return Err(PushStop {
@@ -715,14 +806,15 @@ impl Transaction<'_> {
             "Push URL changed during verification. Review the destination again."
         );
         args.extend(["--", &p.remote, &spec]);
-        let output = self.send_to(&p.url, &args).await?;
+        let output = self
+            .push_ref(&p.url, &args, &dest, p.previous.as_ref())
+            .await?;
+        // The output of a pre-push hook comes along. The remote itself is asked
+        // below, so only a result for another ref matters here.
         ensure!(
-            output
-                .split(|b| *b == b'\n')
-                .filter(|row| row.get(1) == Some(&b'\t'))
-                .count()
-                == 1,
-            "Unexpected push response."
+            crate::runner::push_results(&output)
+                .all(|(_, refs, _)| refs.ends_with(format!(":{dest}").as_bytes())),
+            "Git reported an update of another ref. Inspect the remote before you continue."
         );
         ensure!(
             self.observe_remote(p).await?.as_ref() == Some(tip),
@@ -926,7 +1018,7 @@ impl Transaction<'_> {
             self.git.transport_url(s, remote, true, &self.token).await? == url,
             "Tag destination changed during verification. Review again."
         );
-        self.send_to(
+        self.push_ref(
             url,
             &[
                 "push",
@@ -939,6 +1031,8 @@ impl Transaction<'_> {
                 remote,
                 &format!("{}:{full}", id.full()),
             ],
+            &full,
+            None,
         )
         .await?;
         ensure!(

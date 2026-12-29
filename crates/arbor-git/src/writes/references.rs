@@ -9,35 +9,138 @@ fn remote_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 impl Runner {
-    pub async fn remote_list(&self, repo: &Checkout, token: &Cancellation) -> Result<Vec<Remote>> {
+    /// The remotes Arbor can manage, and the names of all others. One with an
+    /// unusual name or address must not hide the rest.
+    pub async fn remote_list(
+        &self,
+        repo: &Checkout,
+        token: &Cancellation,
+    ) -> Result<(Vec<Remote>, Vec<String>)> {
         verify(repo)?;
         let root = &repo.root.canonical;
         let names = self.read(root, &["remote"], token).await?;
         let mut rows = vec![];
-        for name in std::str::from_utf8(&names)?.lines() {
-            ensure!(remote_name(name), "Unsupported remote name");
-            let url = self
-                .config(root, &format!("remote.{name}.url"), token)
-                .await?
-                .context("Missing remote URL")?;
-            endpoint(&url, self.isolated)?;
-            let push = self
-                .config(root, &format!("remote.{name}.pushurl"), token)
-                .await?;
-            if let Some(value) = &push {
-                endpoint(value, self.isolated)?;
+        let mut unsupported = vec![];
+        for name in names.split(|b| *b == b'\n').filter(|name| !name.is_empty()) {
+            match self.managed_remote(root, name, token).await {
+                Ok(remote) => rows.push(remote),
+                Err(_) if !token.canceled() => {
+                    unsupported.push(arbor_domain::display_bytes(name));
+                }
+                Err(error) => return Err(error),
             }
-            rows.push(Remote {
-                name: name.into(),
-                fetch: url,
-                push,
-            });
         }
-        Ok(rows)
+        Ok((rows, unsupported))
+    }
+    async fn managed_remote(
+        &self,
+        root: &Path,
+        name: &[u8],
+        token: &Cancellation,
+    ) -> Result<Remote> {
+        let name = std::str::from_utf8(name)?;
+        ensure!(remote_name(name), "Unsupported remote name");
+        let url = self
+            .config(root, &format!("remote.{name}.url"), token)
+            .await?
+            .context("Missing remote URL")?;
+        endpoint(&url, self.isolated)?;
+        let push = self
+            .config(root, &format!("remote.{name}.pushurl"), token)
+            .await?;
+        if let Some(value) = &push {
+            endpoint(value, self.isolated)?;
+        }
+        Ok(Remote {
+            name: name.into(),
+            fetch: url,
+            push,
+        })
     }
 }
 impl Transaction<'_> {
+    /// Whether refs whose names differ only by letter case share a file.
+    pub(super) async fn folds_refs(&self) -> Result<bool> {
+        let common = &self.plan.expected.repo.common.canonical;
+        Ok(!common.join("reftable").is_dir()
+            && self
+                .git
+                .config(self.root(), "core.ignorecase", &self.token)
+                .await?
+                .is_some_and(|v| v.eq_ignore_ascii_case("true")))
+    }
+    /// Git would store this ref under the name of another one, and lose it or
+    /// move the other one later.
+    pub(super) async fn ensure_own_spelling(&self, full: &str) -> Result<()> {
+        let refs = &self.plan.expected.refs;
+        if refs.iter().any(|r| r.name == full.as_bytes()) {
+            return Ok(());
+        }
+        let taken = refs
+            .iter()
+            .find_map(|r| crate::aliases::respelled(full.as_bytes(), &r.name));
+        if let Some(taken) = taken
+            && self.folds_refs().await?
+        {
+            let short = |name: &[u8]| {
+                let name = ["refs/heads/", "refs/tags/", "refs/remotes/"]
+                    .iter()
+                    .find_map(|kind| name.strip_prefix(kind.as_bytes()))
+                    .unwrap_or(name);
+                arbor_domain::display_bytes(name)
+            };
+            bail!(
+                "This disk ignores letter case, and {} already exists. Use the same letters, or choose another name.",
+                short(taken)
+            );
+        }
+        Ok(())
+    }
+    /// Two branches with the same letters, made elsewhere. Any change to one
+    /// can reach the other here.
+    pub(super) async fn ensure_distinct(&self, branch: &str) -> Result<()> {
+        let full = format!("refs/heads/{branch}");
+        let twin =
+            self.plan.expected.refs.iter().find(|r| {
+                r.name != full.as_bytes() && crate::aliases::same(&r.name, full.as_bytes())
+            });
+        if let Some(twin) = twin
+            && self.folds_refs().await?
+        {
+            bail!(
+                "{} differs from {branch} only by letter case, and this disk cannot tell them apart. Create a branch with another name at each commit first, then remove both with Git.",
+                arbor_domain::display_bytes(&twin.name[b"refs/heads/".len()..])
+            );
+        }
+        Ok(())
+    }
+    /// Two remotes whose names differ only by letter case would share their
+    /// tracking branches here.
+    async fn ensure_own_remote(&self, name: &str) -> Result<()> {
+        self.ensure_own_spelling(&format!("refs/remotes/{name}/HEAD"))
+            .await?;
+        let (list, others) = self
+            .git
+            .remote_list(&self.plan.expected.repo, &self.token)
+            .await?;
+        let twin = list
+            .iter()
+            .map(|remote| &remote.name)
+            .chain(&others)
+            .find(|other| {
+                *other != name && crate::aliases::same(other.as_bytes(), name.as_bytes())
+            });
+        if let Some(twin) = twin
+            && self.folds_refs().await?
+        {
+            bail!(
+                "This disk ignores letter case, and the remote {twin} already exists. Choose another name."
+            );
+        }
+        Ok(())
+    }
     pub(super) async fn ensure_free_ref(&self, full: &str) -> Result<()> {
+        self.ensure_own_spelling(full).await?;
         let indirect = self
             .git
             .run(
@@ -77,12 +180,29 @@ impl Transaction<'_> {
                     self.git.branch_review(s, name, &self.token).await? == **approved,
                     "Branch, tracking or worktree changed. Inspect the branch again."
                 );
+                self.ensure_distinct(name).await?;
                 let old = format!("refs/heads/{name}");
                 if let Rename(_, new) = op {
                     if let Some(reason) = approved.rename_issue() {
                         bail!("{reason}");
                     }
                     self.valid_name(new).await?;
+                    // Git moves HEAD along only if it has the same letters. It
+                    // would point at a branch that no longer exists.
+                    if let Some(owner) = &approved.owner {
+                        let args = ["symbolic-ref", "-q", "HEAD"];
+                        let head = self.git.read(owner, &args, &self.token).await?;
+                        ensure!(
+                            head.trim_ascii_end() == old.as_bytes(),
+                            "HEAD spells {name} with other letters, so Git cannot rename it safely. Run git checkout {name} there first."
+                        );
+                    }
+                    ensure!(
+                        name == new
+                            || !crate::aliases::same(name.as_bytes(), new.as_bytes())
+                            || !self.folds_refs().await?,
+                        "This disk ignores letter case. To change only the letters of {name}, rename it to another name first, then to {new}."
+                    );
                     let new_ref = format!("refs/heads/{new}");
                     self.ensure_free_ref(&new_ref).await?;
                     ensure!(
@@ -283,12 +403,14 @@ impl Transaction<'_> {
             RemoteAdd(name, url) => {
                 ensure!(remote_name(name), "Invalid remote name.");
                 endpoint(url, self.git.isolated)?;
+                self.ensure_own_remote(name).await?;
                 self.ready().await?;
                 self.run(&["remote", "add", name, url], &[]).await?;
                 ensure!(
                     self.git
                         .remote_list(&s.repo, &self.token)
                         .await?
+                        .0
                         .contains(&Remote {
                             name: name.clone(),
                             fetch: url.clone(),
@@ -313,6 +435,7 @@ impl Transaction<'_> {
                             remote_name(new) && new != name,
                             "Enter a different, valid remote name."
                         );
+                        self.ensure_own_remote(new).await?;
                         // Git would rename the remote, then stop halfway.
                         let prefix = format!("refs/remotes/{new}/");
                         if let Some(old) = s
@@ -344,6 +467,7 @@ impl Transaction<'_> {
                     self.git
                         .remote_list(&s.repo, &self.token)
                         .await?
+                        .0
                         .contains(previous),
                     "Remote configuration changed. Review again."
                 );
@@ -390,7 +514,7 @@ impl Transaction<'_> {
                     self.protect_refs(copies).await?;
                 }
                 self.ready().await?;
-                let before = self.git.remote_list(&s.repo, &self.token).await?;
+                let (before, others) = self.git.remote_list(&s.repo, &self.token).await?;
                 ensure!(
                     before.contains(previous),
                     "Remote configuration changed. Review again."
@@ -426,13 +550,14 @@ impl Transaction<'_> {
                     }
                     _ => unreachable!(),
                 }
-                let after = self.git.remote_list(&s.repo, &self.token).await?;
+                let (after, now) = self.git.remote_list(&s.repo, &self.token).await?;
                 let removed = matches!(op, RemoteRemove(_));
                 ensure!(
-                    before
-                        .iter()
-                        .filter(|v| *v != previous)
-                        .all(|v| after.contains(v))
+                    others == now
+                        && before
+                            .iter()
+                            .filter(|v| *v != previous)
+                            .all(|v| after.contains(v))
                         && after.len() + usize::from(removed) == before.len()
                         && !after.contains(previous)
                         && (removed || after.contains(&desired)),
@@ -528,8 +653,12 @@ impl Transaction<'_> {
                         .any(|r| r.name == format!("refs/heads/{local}").as_bytes()),
                 "Choose a new local name and clean checkout."
             );
+            self.ensure_own_spelling(&format!("refs/heads/{local}"))
+                .await?;
             let current = s.status.head.as_ref().and_then(Head::oid);
             self.git.check_blobs(s, current, tip, &self.token).await?;
+            self.keep_modules(tip).await?;
+            let kept = self.keep_detached().await?;
             self.ready().await?;
             let head = Head::Attached(local.as_bytes().to_owned(), tip.clone());
             note = self
@@ -546,6 +675,7 @@ impl Transaction<'_> {
                     &head,
                 )
                 .await?;
+            note.push_str(&kept);
         } else {
             ensure!(
                 matches!(&s.status.head,Some(Head::Attached(name,_)) if name==local.as_bytes())

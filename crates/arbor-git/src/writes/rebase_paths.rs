@@ -5,15 +5,33 @@ use arbor_app::operations::Integration;
 use std::collections::BTreeSet;
 
 #[derive(Default)]
-pub(super) struct Destinations(BTreeSet<RepoPath>);
+pub(super) struct Destinations {
+    /// Git writes these. Nothing may be there.
+    files: BTreeSet<RepoPath>,
+    /// Submodules it adds. It accepts a folder and leaves its contents alone.
+    modules: BTreeSet<RepoPath>,
+    /// Submodules whose folder makes way for something else.
+    replaced: BTreeSet<RepoPath>,
+}
 
 impl Destinations {
+    pub(super) fn adds_module(&self, path: &[u8]) -> bool {
+        RepoPath::new(path).is_some_and(|path| self.modules.contains(&path))
+    }
     pub(super) fn check(&self, plan: &Plan) -> Result<()> {
+        let repo = &plan.expected.repo;
+        for path in &self.replaced {
+            files::ensure_empty_module(repo, path)?;
+        }
+        let blocked = self
+            .modules
+            .iter()
+            .filter(|p| !files::module_place(repo, p));
         check_destinations(
-            &plan.expected.repo,
+            repo,
             plan.action.title(),
             &plan.cancel,
-            &self.0,
+            self.files.iter().chain(blocked),
         )
     }
 }
@@ -68,10 +86,10 @@ impl Transaction<'_> {
             arbor_domain::Features::PATH_ALIAS
         );
 
-        // Diffing from each tree to the approved index makes D mean a
-        // destination with no index entry. Disable rename detection so
-        // both ends remain visible. Check intermediate trees as well as
-        // the final tip. A later deletion cannot rescue a displaced file.
+        // Check intermediate trees as well as the final tip. A later deletion
+        // cannot rescue a displaced file.
+        let modules = self.module_paths();
+        let ignores_case = !modules.is_empty() && self.disk_ignores_case().await?;
         let mut paths = Destinations::default();
         let mut seen = BTreeSet::new();
         let mut total = 0;
@@ -79,34 +97,22 @@ impl Transaction<'_> {
             if !seen.insert(id.full()) {
                 continue;
             }
-            let raw = self
-                .read(&[
-                    "diff",
-                    "--cached",
-                    "--no-renames",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--ignore-submodules=none",
-                    "--name-only",
-                    "--diff-filter=D",
-                    "-z",
-                    id.full(),
-                    "--",
-                ])
-                .await?;
-            total += raw.len();
+            let (entries, listed) = self.differing_kinds(id).await?;
+            total += listed;
             ensure!(
                 total <= 32 * MIB,
                 "Too many paths to check safely. Review this rebase with Git."
             );
-            for record in raw.split_inclusive(|b| *b == 0) {
-                let path = record
-                    .strip_suffix(&[0])
-                    .and_then(RepoPath::new)
-                    .context("Incomplete rebase destination.")?;
-                paths.0.insert(path);
+            let risk = super::modules::at_risk(&modules, ignores_case, &entries);
+            paths.replaced.extend(risk);
+            for entry in entries.into_iter().filter(|entry| entry.status == b'D') {
+                if entry.module {
+                    paths.modules.insert(entry.path);
+                } else {
+                    paths.files.insert(entry.path);
+                }
                 ensure!(
-                    paths.0.len() <= 100_000,
+                    paths.files.len() <= 100_000,
                     "Too many destinations to check safely. Review this rebase with Git."
                 );
             }

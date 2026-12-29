@@ -106,6 +106,57 @@ pub(super) fn saved_open_name(identity: &[u8]) -> Result<String> {
     ))
 }
 
+/// Whether nothing can use this saved checkout any more. Its worktree was
+/// removed, or it was moved and has another name now. A checkout on a drive
+/// that is not connected still has its Git directory in the repository.
+pub(super) fn gone(identity: &[u8]) -> bool {
+    let path = |bytes| Path::new(std::ffi::OsStr::from_bytes(bytes));
+    let (root, dir, inode, volume) = if let Some((_, [root, dir, _])) = folders(identity) {
+        // The device number of an older record may have changed since.
+        let inode = u64::from_le_bytes(dir.inode.try_into().unwrap_or_default());
+        (path(root.path), path(dir.path), inode, None)
+    } else {
+        let Some((CURRENT..=3, mut rest)) =
+            identity.split_first().map(|(kind, rest)| (*kind, rest))
+        else {
+            return false;
+        };
+        let mut next = || {
+            let (volume, tail) = rest.split_first_chunk::<16>()?;
+            let (inode, tail) = tail.split_first_chunk::<8>()?;
+            let end = tail.iter().position(|b| *b == 0)?;
+            rest = &tail[end + 1..];
+            Some((*volume, u64::from_le_bytes(*inode), path(&tail[..end])))
+        };
+        let (Some(root), Some((volume, inode, dir))) = (next(), next()) else {
+            return false;
+        };
+        (root.2, dir, inode, Some(volume))
+    };
+    match dir.symlink_metadata() {
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        Ok(meta) if meta.ino() != inode => true,
+        Ok(_)
+            if volume
+                .zip(arbor_volume::uuid(dir))
+                .is_some_and(|(then, now)| then != now) =>
+        {
+            true
+        }
+        // The old name still leads there, as through a link or with other
+        // letters. The checkout itself is saved under its real name.
+        Ok(_) if dir.canonicalize().is_ok_and(|now| now != dir) => true,
+        // Git notes where it moved a linked worktree, possibly relative to its
+        // own folder.
+        Ok(_) => fs::read(dir.join("gitdir")).is_ok_and(|now| {
+            dir.join(std::ffi::OsStr::from_bytes(now.trim_ascii_end()))
+                .parent()
+                .and_then(|now| now.canonicalize().ok())
+                .is_some_and(|now| now != root)
+        }),
+    }
+}
+
 struct Folder<'a> {
     device: u64,
     inode: &'a [u8],

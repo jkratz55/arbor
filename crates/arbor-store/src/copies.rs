@@ -27,16 +27,20 @@ impl Saved {
     pub(super) fn load(
         dir: &fs::File,
         db: &Connection,
-        repo: &Checkout,
+        owners: &[Vec<u8>],
         id: i64,
         removal: Option<&Archive>,
     ) -> Result<Self> {
-        let (operation, locator, path, size, checksum): (i64,String,Vec<u8>,i64,[u8;32]) = db.query_row(
-            "SELECT operation,locator,path,size,checksum FROM recovery r JOIN operations o ON r.operation=o.id
-             WHERE checkout=? AND r.id=? AND kind='file'",
-            params![fingerprint(repo),id],
-            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
+        let (owner, operation, locator, path, size, checksum): (Vec<u8>,i64,String,Vec<u8>,i64,[u8;32]) = db.query_row(
+            "SELECT checkout,operation,locator,path,size,checksum FROM recovery r JOIN operations o ON r.operation=o.id
+             WHERE r.id=? AND kind='file'",
+            params![id],
+            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
         )?;
+        ensure!(
+            owners.contains(&owner),
+            "This copy belongs to another checkout."
+        );
         let size = u64::try_from(size)?;
         ensure!(
             size <= MAX

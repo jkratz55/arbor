@@ -29,6 +29,22 @@ impl Database {
         Ok(())
     }
 
+    /// This checkout first, then former ones of the same repository. Nobody
+    /// else can show, use or expire what those left in Recovery.
+    fn owners(&self, repo: &Checkout) -> Result<Vec<Vec<u8>>> {
+        identity::observe(repo);
+        let own = fingerprint(repo);
+        let others: Vec<Vec<u8>> = {
+            let db = self.lock()?;
+            let mut stmt = db.prepare("SELECT DISTINCT checkout FROM recovery r JOIN operations o ON r.operation=o.id WHERE shared=?1 AND checkout<>?2")?;
+            stmt.query_map(params![shared_key(repo).as_bytes(), own], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        // Look at the folders without holding the database.
+        let gone = others.into_iter().filter(|saved| identity::gone(saved));
+        Ok(std::iter::once(own).chain(gone).collect())
+    }
+
     fn lease(&self, shared: &str) -> Result<Lease> {
         let lock = self.lock_file(&format!("{shared}.lock"))?;
         Lease::acquire(lock).map_err(|error| {
@@ -321,12 +337,17 @@ impl Journal for Database {
         .collect()
     }
     fn archives(&self, repo: &Checkout) -> Result<Vec<Archive>> {
-        identity::observe(repo);
+        let owners = self.owners(repo)?;
         let db = self.lock()?;
-        let mut stmt=db.prepare("SELECT r.id,operation,action,locator,datetime(expires,'unixepoch','localtime'),expires<=unixepoch(),kind,checksum,path,mode,restore_check FROM recovery r JOIN operations o ON r.operation=o.id WHERE checkout=? ORDER BY r.id DESC")?;
-        let mut rows = stmt.query([fingerprint(repo)])?;
+        let mut stmt=db.prepare("SELECT r.id,operation,action,locator,datetime(expires,'unixepoch','localtime'),expires<=unixepoch(),kind,checksum,path,mode,restore_check,checkout FROM recovery r JOIN operations o ON r.operation=o.id WHERE shared=? ORDER BY r.id DESC")?;
+        let mut rows = stmt.query([shared_key(repo).as_bytes()])?;
         let mut result = Vec::new();
         while let Some(r) = rows.next()? {
+            let owner: Vec<u8> = r.get(11)?;
+            if !owners.contains(&owner) {
+                continue;
+            }
+            let elsewhere = owner != owners[0];
             let kind: String = r.get(6)?;
             let path: Option<Vec<u8>> = r.get(8)?;
             let oid = if kind == "ref" {
@@ -335,7 +356,8 @@ impl Journal for Database {
                 None
             };
             let locator: String = r.get(3)?;
-            let mut expected: Option<Vec<u8>> = r.get(10)?;
+            // Save Copy works. The path may mean another file here.
+            let mut expected = r.get::<_, Option<Vec<u8>>>(10)?.filter(|_| !elsewhere);
             let mut access = CopyAccess::Ordinary;
             if kind == "file" {
                 ensure!(
@@ -359,6 +381,7 @@ impl Journal for Database {
             }
             result.push(Archive {
                 access,
+                elsewhere,
                 id: r.get(0)?,
                 operation: r.get(1)?,
                 label: r.get(2)?,
@@ -389,16 +412,34 @@ impl Journal for Database {
         Ok(flag.is_none_or(|f| f == [1]))
     }
     fn remove_copy(&self, repo: &Checkout, archive: &Archive) -> Result<()> {
-        identity::observe(repo);
+        let owners = self.owners(repo)?;
         let mut db = self.lock()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if let Some(oid) = &archive.oid {
-            let count=tx.execute("DELETE FROM recovery WHERE id=? AND operation=? AND kind='ref'
-                 AND locator=? AND checksum=? AND operation IN (SELECT id FROM operations WHERE checkout=?)",
-                params![archive.id,archive.operation,archive.locator,oid.full().as_bytes(),fingerprint(repo)])?;
-            ensure!(count == 1, "Recovery record changed.");
+            let owner = tx
+                .query_row(
+                    "SELECT checkout FROM operations WHERE id=?",
+                    [archive.operation],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let count = tx.execute(
+                "DELETE FROM recovery WHERE id=? AND operation=? AND kind='ref'
+                 AND locator=? AND checksum=?",
+                params![
+                    archive.id,
+                    archive.operation,
+                    archive.locator,
+                    oid.full().as_bytes()
+                ],
+            )?;
+            ensure!(
+                count == 1 && owner.is_some_and(|owner| owners.contains(&owner)),
+                "Recovery record changed."
+            );
         } else {
-            let saved = copies::Saved::load(&self.support, &tx, repo, archive.id, Some(archive))?;
+            let saved =
+                copies::Saved::load(&self.support, &tx, &owners, archive.id, Some(archive))?;
             // Check the database write first. Roll it back if the file has changed.
             ensure!(
                 tx.execute("DELETE FROM recovery WHERE id=?", [archive.id])? == 1,
@@ -600,14 +641,16 @@ impl Journal for Database {
             ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM recovery WHERE id=? AND operation=? AND path=? AND mode=? AND checksum=?)",
                 params![proof.id,operation,proof.path.bytes(),proof.mode,proof.checksum],|row|row.get::<_,bool>(0))?,
                 "The backup record no longer matches the approved file.");
-            copies::Saved::load(&self.support, &tx, repo, proof.id, None)?.verify_live()?;
+            copies::Saved::load(&self.support, &tx, &[fingerprint(repo)], proof.id, None)?
+                .verify_live()?;
         }
         tx.commit()?;
         check_support(&self.dir, &self.support)
     }
     fn read_copy(&self, repo: &Checkout, copy: i64) -> Result<Vec<u8>> {
+        let owners = self.owners(repo)?;
         let db = self.lock()?;
-        copies::Saved::load(&self.support, &db, repo, copy, None)?.read()
+        copies::Saved::load(&self.support, &db, &owners, copy, None)?.read()
     }
     fn save_copy(&self, repo: &Checkout, copy: i64, out: PathBuf) -> Result<()> {
         let data = self.read_copy(repo, copy)?;
@@ -615,9 +658,18 @@ impl Journal for Database {
             .create_new(true)
             .write(true)
             .mode(0o600)
-            .open(out)?;
-        file.write_all(&data)?;
-        file.sync_all()?;
+            .open(&out)?;
+        let created = file.metadata()?;
+        if let Err(error) = write_export(&mut file, &data) {
+            // Remove only this file, never one that took its name meanwhile.
+            if out
+                .symlink_metadata()
+                .is_ok_and(|now| (now.dev(), now.ino()) == (created.dev(), created.ino()))
+            {
+                let _ = fs::remove_file(&out);
+            }
+            return Err(error);
+        }
         Ok(())
     }
     fn timeline(&self, repo: &Checkout, siblings: bool) -> Result<Vec<Entry>> {

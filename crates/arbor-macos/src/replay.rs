@@ -244,6 +244,8 @@ impl Window {
 
 impl Panel {
     pub fn rebuild_plan(&mut self, i: usize) {
+        // The footer below follows the edit. An older one no longer applies.
+        self.note = None;
         let Mode::Replay(series) = &self.mode else {
             return;
         };

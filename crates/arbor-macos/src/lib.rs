@@ -194,7 +194,8 @@ define_class!(
         }
         #[unsafe(method(applicationShouldTerminate:))]
         fn terminate(&self,_:&NSApplication)->NSApplicationTerminateReply{
-            if let Ok(mut windows)=self.ivars().ui.try_borrow_mut() && windows.iter_mut().all(|w|w.can_close(false)){
+            // Ask about edits only once nothing else keeps Arbor open.
+            if let Ok(mut windows)=self.ivars().ui.try_borrow_mut() && windows.iter_mut().all(|w|w.finished(false)) && windows.iter_mut().all(Window::gives_up_edits){
                 if !self.ivars().probe{library::remember_open(&windows)}
                 NSApplicationTerminateReply::TerminateNow
             }else{NSApplicationTerminateReply::TerminateCancel}
@@ -1245,6 +1246,13 @@ impl Window {
         ui
     }
     fn can_close(&mut self, defer: bool) -> bool {
+        self.finished(defer) && self.gives_up_edits()
+    }
+    fn gives_up_edits(&mut self) -> bool {
+        self.leaves_plan() && self.resolver.as_mut().is_none_or(Resolver::can_leave)
+    }
+    /// Nothing is running and nothing waits to be saved.
+    fn finished(&mut self, defer: bool) -> bool {
         if self.work.message.is_some() {
             self.status
                 .setStringValue(ns_string!("Close the message editor before leaving."));
@@ -1267,10 +1275,7 @@ impl Window {
             ));
             return false;
         }
-        if self.wait_for_draft(defer.then_some(drafts::Leave::Close)) {
-            return false;
-        }
-        self.leaves_plan() && self.resolver.as_mut().is_none_or(Resolver::can_leave)
+        !self.wait_for_draft(defer.then_some(drafts::Leave::Close))
     }
     fn retire_checkout_editors(&mut self) {
         self.work.compose.retire_fields();
@@ -1937,7 +1942,7 @@ impl Window {
             }
             Answer::BranchReview(s, review) => self.branch_inspector(s, review),
             Answer::TagReview(s, review) => self.tag_inspector(s, *review),
-            Answer::RemoteList(s, rows) => self.remote_editor(s, rows),
+            Answer::RemoteList(s, rows, others) => self.remote_editor(s, rows, &others),
             Answer::Series(s, mut series) if self.probe && self.ticks == 460 => {
                 assert_eq!(s.status.head.as_ref().unwrap().label(), "demo/plan");
                 assert_eq!(series.steps.len(), 4);
@@ -2032,7 +2037,7 @@ impl Window {
                     "lines"
                 };
                 let title = format!("{verb} {} {unit} in {}?", selection.len(), c.path.display());
-                let panel = resolve::confirmation(
+                let panel = resolve::code_confirmation(
                     &title,
                     "Resulting index file. The working file stays unchanged. Unique staged contents will be protected in private plaintext storage.",
                     &text,
@@ -2132,7 +2137,7 @@ impl Window {
                 }
                 let count = patches.len();
                 let unit = if count == 1 { "file" } else { "files" };
-                if confirm_text(
+                if resolve::confirm_code(
                     &format!("{title} {count} visible {unit}?"),
                     "Whole files include all whitespace changes. ? means newly tracked. Review for secrets. Arbor saves unique outgoing staged bytes in private plaintext storage.",
                     &paths,

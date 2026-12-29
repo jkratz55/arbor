@@ -260,6 +260,26 @@ fn read_bookmarks(db: &Connection) -> Result<Vec<Bookmark>> {
     drop(stmt);
     Ok(items)
 }
+/// Some network shares refuse the full sync that macOS asks for. An ordinary
+/// one still reports a disk that is full.
+fn write_export(file: &mut fs::File, bytes: &[u8]) -> Result<()> {
+    use rustix::io::Errno;
+    use std::io::Write;
+    file.write_all(bytes)?;
+    if let Err(error) = file.sync_all() {
+        let code = error.raw_os_error();
+        let unsupported = [Errno::NOTSUP, Errno::INVAL, Errno::NOTTY];
+        if !unsupported.iter().any(|n| Some(n.raw_os_error()) == code) {
+            return Err(error.into());
+        }
+        match rustix::fs::fsync(&*file) {
+            Err(e) if !unsupported.contains(&e) => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 impl Store for Database {
     fn begin_setup(
         &self,
@@ -313,7 +333,6 @@ impl Store for Database {
     }
     fn export_bytes(&self, repo: &Checkout, path: PathBuf, bytes: &[u8]) -> Result<()> {
         use rustix::fs::{Mode, OFlags, open, openat};
-        use std::io::Write;
         let folder = path
             .parent()
             .context("Select an output folder.")?
@@ -367,14 +386,18 @@ impl Store for Database {
             )
             .context("Choose an unused destination.")?,
         );
+        // A USB drive may keep no permissions. The user chose that place.
         let meta = file.metadata()?;
         ensure!(
-            meta.is_file() && meta.nlink() == 1 && meta.mode() & 0o7777 == 0o600,
-            "Cannot create a private export."
+            meta.is_file() && meta.nlink() == 1,
+            "Cannot create the export here. Choose another folder."
         );
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        directory.sync_all()?;
+        if let Err(error) = write_export(&mut file, bytes) {
+            // Never leave something that looks like a saved copy.
+            let _ = rustix::fs::unlinkat(&directory, name, rustix::fs::AtFlags::empty());
+            return Err(error);
+        }
+        let _ = directory.sync_all();
         Ok(())
     }
     fn draft_policy(&self, change: Option<bool>) -> Result<bool> {

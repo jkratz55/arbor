@@ -292,7 +292,7 @@ impl Window {
     pub(super) fn hold_review(&mut self, answer: Answer) -> Option<Answer> {
         let (Answer::BranchReview(s, _)
         | Answer::TagReview(s, _)
-        | Answer::RemoteList(s, _)
+        | Answer::RemoteList(s, ..)
         | Answer::ChangeReview(s, _)
         | Answer::MergeReview(s, _)
         | Answer::InspectedRemote(s, ..)
@@ -332,9 +332,13 @@ impl Window {
             Some((kind, query)) if self.work.repeated <= 5 && self.transfer_current(&now, kind) => {
                 self.session.request(query)
             }
-            _ => self.status.setStringValue(ns_string!(
-                "The repository changed before this was ready. Choose the command again."
-            )),
+            _ => {
+                // Refreshes keep coming here. Do not let the next one hide it.
+                let reason =
+                    "The repository changed before this was ready. Choose the command again.";
+                self.work.compose.notice = Some((std::time::Instant::now(), reason.into()));
+                self.status.setStringValue(&ns(reason));
+            }
         }
         None
     }
@@ -729,6 +733,8 @@ impl Window {
         } else if s.operation == Operation::CherryPick && s.skip_allowed() && !s.continue_allowed()
         {
             "No staged changes remain for this cherry-pick. Review the selected commit and choose Skip to omit it, or finish in Git to preserve an empty commit."
+        } else if s.step_repeats() {
+            "Git could not make this commit and put it back on its list. A file may be in its way, or signing was refused. Fix the cause, then choose Continue to apply it again."
         } else if s.continue_allowed() {
             "Review the staged changes and select Continue to resume. Git checks the active operation again."
         } else {

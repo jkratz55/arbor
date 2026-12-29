@@ -904,7 +904,12 @@ impl Window {
         let doc = &mut self.work.document;
         let top = editor.visibleRect().origin.y;
         let caret = NSTextInputClient::selectedRange(&**editor).location;
-        let moved = doc.caret != Some(caret);
+        // A diff that has just loaded may show a kept place far from its caret.
+        let shows = |offset: usize| {
+            let at = |y| editor.characterIndexForInsertionAtPoint(NSPoint::new(19., y));
+            (at(top + 3.)..=at(top + editor.visibleRect().size.height)).contains(&offset)
+        };
+        let moved = doc.caret.map_or_else(|| shows(caret), |old| old != caret);
         if doc.files.is_empty() || (!moved && doc.scroll_y == Some(top)) {
             return;
         }

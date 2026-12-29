@@ -141,8 +141,13 @@ impl Window {
                     CopyAccess::ExportOnly => "Export only · ",
                     CopyAccess::Unavailable => "Unavailable · ",
                 };
+                let origin = if e.elsewhere {
+                    "Former location · "
+                } else {
+                    ""
+                };
                 format!(
-                    "#{id}    {access}{}    {}    ·    {}",
+                    "#{id}    {access}{origin}{}    {}    ·    {}",
                     e.label,
                     e.path
                         .as_ref()

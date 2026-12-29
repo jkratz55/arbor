@@ -43,7 +43,7 @@ impl Sandbox {
         from: &Oid,
         to: &Oid,
         token: &Cancellation,
-        mut visit: impl FnMut(RepoPath, bool) -> Result<()>,
+        mut visit: impl FnMut(RepoPath, u8) -> Result<()>,
     ) -> Result<()> {
         let delta = self
             .git
@@ -76,7 +76,7 @@ impl Sandbox {
                 .and_then(|row| row.strip_suffix(&[0]))
                 .and_then(RepoPath::new)
                 .context("Incomplete or invalid forecast path.")?;
-            visit(path, status == b"A\0")?;
+            visit(path, status[0])?;
         }
         Ok(())
     }
@@ -177,11 +177,14 @@ impl Runner {
         let sandbox = Sandbox::new(self, repo)?;
         let (tree, conflicts) = sandbox.merge(root, base, head, incoming, token).await?;
         let mut added = Vec::new();
+        let mut retyped = Vec::new();
         let mut changed_paths = 0;
         sandbox
-            .changes(root, head, &tree, token, |path, is_new| {
+            .changes(root, head, &tree, token, |path, status| {
                 changed_paths += 1;
-                if is_new {
+                if status == b'T' {
+                    retyped.push(path);
+                } else if status == b'A' {
                     ensure!(
                         added.len() < 100_000,
                         "Too many new paths to check safely. Review this operation with Git."
@@ -194,6 +197,7 @@ impl Runner {
         Ok(IntegrationForecast {
             tree,
             added,
+            retyped,
             conflicts,
             changed_paths,
         })

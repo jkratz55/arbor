@@ -188,6 +188,32 @@ pub(super) fn blocker(repo: &Checkout, path: &RepoPath) -> Result<Option<RepoPat
     Ok(None)
 }
 
+/// Git deletes the folder of a submodule, with all the work in it, if a file
+/// or link takes its place. An empty one holds nothing.
+pub(super) fn ensure_empty_module(repo: &Checkout, path: &RepoPath) -> Result<()> {
+    let folder = repo.root.canonical.join(OsStr::from_bytes(path.bytes()));
+    let filled = match folder.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => fs::read_dir(&folder)?.next().is_some(),
+        Ok(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(
+        !filled,
+        "{} is a submodule with files in its folder. Git would put other files in its place and could delete the work in it. Run git submodule deinit on it, or move the folder away, then try again.",
+        path.display()
+    );
+    Ok(())
+}
+/// Whether Git leaves what is there alone when this path stays a submodule.
+pub(super) fn module_place(repo: &Checkout, path: &RepoPath) -> bool {
+    let folder = repo.root.canonical.join(OsStr::from_bytes(path.bytes()));
+    match folder.symlink_metadata() {
+        Ok(meta) => meta.is_dir(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 pub(crate) fn entry_identity(repo: &Checkout, path: &RepoPath) -> Result<Option<(unix::Dev, u64)>> {
     let (dir, name) = parent(&repo.root, path, false)?;
     match unix::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {

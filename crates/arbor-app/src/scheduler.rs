@@ -22,7 +22,8 @@ pub(crate) struct Repository {
 /// start while a write is queued, and any write ends it.
 #[derive(Default)]
 struct Saving {
-    running: Option<Cancellation>,
+    /// Running, or still waiting for a turn.
+    jobs: Vec<Cancellation>,
     queued_writes: usize,
 }
 struct Queued<'a>(&'a Repository);
@@ -44,8 +45,8 @@ impl Repository {
         self.saving.lock().unwrap_or_else(|p| p.into_inner())
     }
     pub fn stop_saving(&self) {
-        if let Some(running) = &self.saving().running {
-            running.cancel();
+        for job in &self.saving().jobs {
+            job.cancel();
         }
     }
     pub fn generation(&self) -> u64 {
@@ -74,27 +75,35 @@ impl Drop for Writer {
     }
 }
 
+/// A write or a closed window can end this from the moment it is planned.
 pub(crate) struct SavingTimes {
-    repo: Arc<Repository>,
-    _permit: OwnedSemaphorePermit,
+    group: Arc<Repository>,
+    cancel: Cancellation,
+    _permits: Option<[OwnedSemaphorePermit; 2]>,
 }
 impl Drop for SavingTimes {
     fn drop(&mut self) {
-        self.repo.saving().running = None;
+        let mut saving = self.group.saving();
+        saving.jobs.retain(|job| !job.same(&self.cancel));
     }
 }
 
 pub(crate) struct Scheduler {
     groups: Mutex<HashMap<FileIdentity, Weak<Repository>>>,
-    slow: Mutex<HashMap<FileIdentity, std::time::Instant>>,
+    /// Checkouts whose file times need no saving before this moment.
+    rested: Mutex<HashMap<FileIdentity, std::time::Instant>>,
     global: Arc<Semaphore>,
+    /// Reading every file of several checkouts at once would only slow the
+    /// disk down for the windows in use.
+    saving: Arc<Semaphore>,
 }
 impl Scheduler {
     pub fn new() -> Self {
         Self {
             groups: Mutex::new(HashMap::new()),
-            slow: Mutex::new(HashMap::new()),
+            rested: Mutex::new(HashMap::new()),
             global: Arc::new(Semaphore::new(3)),
+            saving: Arc::new(Semaphore::new(1)),
         }
     }
     /// Saving file times rewrites the index. Do that only while no write of
@@ -111,32 +120,46 @@ impl Scheduler {
             .ok();
         (Query::Rescan(repo, idle.is_some()), idle)
     }
-    /// Start saving file times after a slow status, unless that finished in
-    /// the last ten minutes or a write is running or waiting.
-    pub fn save_times(&self, repo: &Checkout, cancel: &Cancellation) -> Option<SavingTimes> {
-        {
-            let mut slow = self.slow.lock().unwrap_or_else(|p| p.into_inner());
-            slow.retain(|_, at| at.elapsed().as_secs() < 600);
-            if slow.contains_key(&repo.git_dir) {
-                return None;
-            }
-        }
+    /// Plan to save file times after a slow status.
+    pub fn plan_saving(&self, repo: &Checkout, cancel: &Cancellation) -> SavingTimes {
         let group = self.group(&repo.common);
-        let mut saving = group.saving();
-        if saving.queued_writes > 0 {
+        group.saving().jobs.push(cancel.clone());
+        SavingTimes {
+            group,
+            cancel: cancel.clone(),
+            _permits: None,
+        }
+    }
+    /// Start it, unless that ended recently or a write is running or waiting.
+    /// Checkouts take turns.
+    pub async fn save_times(&self, repo: &Checkout, mut job: SavingTimes) -> Option<SavingTimes> {
+        if self.rests(repo) {
             return None;
         }
-        let permit = group.writer.clone().try_acquire_owned().ok()?;
-        saving.running = Some(cancel.clone());
+        let only = take(self.saving.clone(), &job.cancel).await.ok()?;
+        // Another window may have done it meanwhile.
+        if self.rests(repo) {
+            return None;
+        }
+        let saving = job.group.saving();
+        if saving.queued_writes > 0 || job.cancel.canceled() {
+            return None;
+        }
+        let permit = job.group.writer.clone().try_acquire_owned().ok()?;
         drop(saving);
-        Some(SavingTimes {
-            repo: group,
-            _permit: permit,
-        })
+        job._permits = Some([only, permit]);
+        Some(job)
     }
-    pub fn saved_times(&self, git_dir: &FileIdentity) {
-        let mut slow = self.slow.lock().unwrap_or_else(|p| p.into_inner());
-        slow.insert(git_dir.clone(), std::time::Instant::now());
+    fn rests(&self, repo: &Checkout) -> bool {
+        let mut rested = self.rested.lock().unwrap_or_else(|p| p.into_inner());
+        rested.retain(|_, until| *until > std::time::Instant::now());
+        rested.contains_key(&repo.git_dir)
+    }
+    /// Try again soon if something kept Git from saving them.
+    pub fn saved_times(&self, git_dir: &FileIdentity, done: bool) {
+        let rest = std::time::Duration::from_secs(if done { 600 } else { 30 });
+        let mut rested = self.rested.lock().unwrap_or_else(|p| p.into_inner());
+        rested.insert(git_dir.clone(), std::time::Instant::now() + rest);
     }
     pub fn group(&self, common: &FileIdentity) -> Arc<Repository> {
         let mut groups = self
@@ -278,6 +301,7 @@ mod tests {
     #[tokio::test]
     async fn saving_file_times_yields_to_every_write_and_is_repeated_until_done() {
         let s = Scheduler::new();
+        let start = |repo, cancel| s.save_times(repo, s.plan_saving(repo, cancel));
         let repo = Checkout {
             root: id(1),
             git_dir: id(2),
@@ -286,20 +310,43 @@ mod tests {
         };
         let c = Cancellation::default();
         let token = Cancellation::default();
-        let saving = s.save_times(&repo, &token).unwrap();
-        assert!(s.save_times(&repo, &c).is_none());
+        let wait = Duration::from_millis(15);
+        let saving = start(&repo, &token).await.unwrap();
+        assert!(timeout(wait, start(&repo, &c)).await.is_err());
         let group = s.group(&repo.common);
         let write = tokio::spawn(async move { group.write(&Cancellation::default()).await });
         timeout(Duration::from_secs(5), token.wait()).await.unwrap();
         drop(saving);
         let writer = write.await.unwrap().unwrap();
-        assert!(s.save_times(&repo, &c).is_none());
+        assert!(start(&repo, &c).await.is_none());
         drop(writer);
         // It was cut short, so it may try again. Once finished it rests.
-        drop(s.save_times(&repo, &c).unwrap());
-        s.saved_times(&repo.git_dir);
-        assert!(s.save_times(&repo, &c).is_none());
+        drop(start(&repo, &c).await.unwrap());
+        s.saved_times(&repo.git_dir, true);
+        assert!(start(&repo, &c).await.is_none());
         assert!(!c.canceled());
+        // One checkout at a time, in the whole app.
+        let other = |n| Checkout {
+            root: id(n),
+            git_dir: id(n + 1),
+            common: id(n + 2),
+            bare: false,
+        };
+        let (first, second) = (other(4), other(7));
+        let running = start(&first, &c).await.unwrap();
+        assert!(timeout(wait, start(&second, &c)).await.is_err());
+        // Closing a window or a write also ends one that is still waiting.
+        let gone = Cancellation::default();
+        let ((), waiting) = tokio::join!(
+            async {
+                tokio::task::yield_now().await;
+                s.group(&second.common).stop_saving();
+            },
+            timeout(Duration::from_secs(5), start(&second, &gone)),
+        );
+        assert!(waiting.unwrap().is_none() && gone.canceled() && !c.canceled());
+        drop(running);
+        assert!(start(&second, &c).await.is_some());
     }
     #[tokio::test]
     async fn queued_cancel_has_no_side_effect_and_siblings_receive_final_generation() {

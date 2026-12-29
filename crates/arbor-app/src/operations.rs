@@ -452,6 +452,8 @@ impl UnrecordedRef {
 #[derive(Debug, Clone)]
 pub struct Archive {
     pub access: CopyAccess,
+    /// Made in a worktree that is gone, or before this repository was moved.
+    pub elsewhere: bool,
     pub id: i64,
     pub operation: i64,
     pub label: String,
@@ -887,6 +889,8 @@ pub struct IntegrationForecast {
     pub tree: Oid,
     /// New working paths relative to the current HEAD, including rename targets.
     pub added: Vec<RepoPath>,
+    /// Paths that become another kind of entry, such as a file for a submodule.
+    pub retyped: Vec<RepoPath>,
     pub conflicts: Vec<RepoPath>,
     pub changed_paths: usize,
 }

@@ -103,6 +103,9 @@ impl Default for Cancellation {
     }
 }
 impl Cancellation {
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        self.0.same_channel(&other.0)
+    }
     pub fn report_tracked(&self, status: &arbor_domain::Status) {
         if self.canceled() {
             return;
@@ -353,7 +356,8 @@ pub enum Answer {
         operations::ReplacementReview,
     ),
     Series(Arc<Snapshot>, arbor_domain::rebase::Series),
-    RemoteList(Arc<Snapshot>, Vec<operations::Remote>),
+    /// With the names of remotes that Arbor cannot manage.
+    RemoteList(Arc<Snapshot>, Vec<operations::Remote>, Vec<String>),
     OpenFile(Arc<Checkout>, arbor_domain::Change, PathBuf, PathBuf),
     Files(Oid, Vec<arbor_domain::RepoPath>, bool),
     FileMatches(String, Vec<usize>),
@@ -436,12 +440,13 @@ pub trait GitRead: Send + Sync + 'static {
         cancel: Cancellation,
     ) -> impl Future<Output = Result<Answer>> + Send;
     /// Let Git save the file times it checks, so the next status is quick.
+    /// False if some are still unsaved.
     fn save_times(
         &self,
         _repo: &Checkout,
         _cancel: &Cancellation,
-    ) -> impl Future<Output = ()> + Send {
-        async {}
+    ) -> impl Future<Output = bool> + Send {
+        async { true }
     }
 }
 
@@ -906,7 +911,12 @@ impl Service {
                         "Arbor hit an internal error and stopped this task. Check Activity before you repeat a change."
                     )));
                     let slow=slow.filter(|_|result.is_ok()
-                        && admitted.get().is_some_and(|at|at.elapsed()>=SLOW_STATUS));
+                        && admitted.get().is_some_and(|at|at.elapsed()>=SLOW_STATUS))
+                        // From here on a closed window or a write ends it.
+                        .map(|(repo,git,policy)|{
+                            let job=policy.plan_saving(&repo,&cancel);
+                            (repo,git,policy,job)
+                        });
                     if !cancel.canceled() || matches!(key.slot, Slot::Setup | Slot::Write) {
                         tx.send(Event { key, result, elapsed:start.elapsed() }).await;
                     }
@@ -914,11 +924,11 @@ impl Service {
                     // Git just checked, once, after the answer is on screen.
                     // Any write to this repository and a closed window end it.
                     if !cancel.canceled()
-                        && let Some((repo,git,policy))=slow
-                        && let Some(_saving)=policy.save_times(&repo,&cancel)
+                        && let Some((repo,git,policy,job))=slow
+                        && let Some(_saving)=policy.save_times(&repo,job).await
                     {
-                        git.save_times(&repo,&cancel).await;
-                        if !cancel.canceled() {policy.saved_times(&repo.git_dir);}
+                        let done=git.save_times(&repo,&cancel).await;
+                        if !cancel.canceled() {policy.saved_times(&repo.git_dir,done);}
                     }
                 });
         });
@@ -1098,8 +1108,9 @@ impl Session {
                 Slot::CommitInfo,
                 Slot::Inventory,
                 Slot::Activity,
-                Slot::History,
             ] {
+                // A search goes on. It reads commits that no write changes, and
+                // nothing would start it again if the write fails.
                 self.invalidate(slot);
             }
         } else if q.slot() == Slot::Status {

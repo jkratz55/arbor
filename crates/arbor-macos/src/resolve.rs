@@ -10,6 +10,24 @@ mod code;
 mod probe;
 pub const RESOLVE: isize = 33;
 
+/// Marks what a diff would mark. The bytes that Git stages stay the same.
+fn show_code(view: &NSTextView, text: &str) {
+    let shown: String = arbor_domain::visible::characters(text).collect();
+    view.setString(&ns(&shown));
+    code_style(view);
+}
+/// Shows a file, with its tabs and direction as in a diff.
+pub(super) fn inspect_code(title: &str, description: &str, body: &str) {
+    let panel = NSAlert::new(mt());
+    panel.setMessageText(&ns(title));
+    panel.setInformativeText(&ns(description));
+    let area = view(rect(0., 0., 690., 365.));
+    let text = editor(&area, area.bounds(), WIDE | TALL, false, title);
+    show_code(&text, body);
+    panel.setAccessoryView(Some(&area));
+    panel.addButtonWithTitle(ns_string!("Close"));
+    panel.runModal();
+}
 pub fn inspect_text(
     title: &str,
     description: &str,
@@ -632,7 +650,7 @@ impl Window {
                 }
             }
             SHOW_BASE => {
-                inspect_text(
+                inspect_code(
                     "Common base",
                     &format!(
                         "{}   ·   Blob {}",
@@ -640,11 +658,10 @@ impl Window {
                         r.data.stages[0].short()
                     ),
                     &r.data.sources[0],
-                    None,
                 );
             }
             SHOW_DISK => {
-                if confirm_text(
+                if confirm_code(
                     "Original working file",
                     "The disk contents when you opened this resolution. Using this file replaces the draft and all region choices. Review every conflict before staging.",
                     &r.data.disk,
@@ -838,18 +855,43 @@ pub fn confirm_text(title: &str, description: &str, value: &str, verb: &str) -> 
     confirmation(title, description, value, verb).runModal() == 1001
 }
 
+pub(super) fn confirm_code(title: &str, description: &str, value: &str, verb: &str) -> bool {
+    code_confirmation(title, description, value, verb).runModal() == 1001
+}
 pub(super) fn confirmation(
     title: &str,
     description: &str,
     value: &str,
     verb: &str,
 ) -> Retained<NSAlert> {
+    text_panel(title, description, value, verb, false)
+}
+/// For files and diffs, which keep their columns and read from left to right.
+pub(super) fn code_confirmation(
+    title: &str,
+    description: &str,
+    value: &str,
+    verb: &str,
+) -> Retained<NSAlert> {
+    text_panel(title, description, value, verb, true)
+}
+fn text_panel(
+    title: &str,
+    description: &str,
+    value: &str,
+    verb: &str,
+    code: bool,
+) -> Retained<NSAlert> {
     let panel = NSAlert::new(mt());
     panel.setMessageText(&ns(title));
     panel.setInformativeText(&ns(description));
     let area = view(rect(0., 0., 690., 365.));
     let text = editor(&area, area.bounds(), WIDE | TALL, false, title);
-    text.setString(&ns(value));
+    if code {
+        show_code(&text, value);
+    } else {
+        text.setString(&ns(value));
+    }
     panel.setAccessoryView(Some(&area));
     panel.addButtonWithTitle(ns_string!("Cancel"));
     panel.addButtonWithTitle(&ns(verb));

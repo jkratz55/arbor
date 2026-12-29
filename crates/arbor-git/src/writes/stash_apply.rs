@@ -62,9 +62,11 @@ impl Runner {
         let mut added = Vec::new();
         let mut tracked = Vec::new();
         sandbox
-            .changes(root, head, &forecast, token, |path, is_new| {
-                if is_new {
+            .changes(root, head, &forecast, token, |path, status| {
+                if status == b'A' {
                     added.push(path.clone());
+                } else if status == b'T' && s.features.modules.contains_key(&path) {
+                    files::ensure_empty_module(&s.repo, &path)?;
                 }
                 tracked.push(path);
                 Ok(())

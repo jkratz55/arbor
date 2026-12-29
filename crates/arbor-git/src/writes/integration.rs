@@ -1,7 +1,7 @@
 use super::*;
 use arbor_app::operations::{ChangeKind, ChangeReview, Integration, MergeReview};
 /// Files that Abort and Skip leave to history. Status cannot see an edit that
-/// a filter hides, so the exact ones carry what they looked like.
+/// a filter hides, so converted ones carry what they looked like.
 #[derive(Default)]
 struct Unchanged {
     paths: std::collections::BTreeSet<RepoPath>,
@@ -11,6 +11,29 @@ struct Unchanged {
 fn stamp(repo: &Checkout, path: &RepoPath) -> Option<crate::observation::Stamp> {
     let path = repo.root.canonical.join(OsStr::from_bytes(path.bytes()));
     path.symlink_metadata().ok().map(|m| (&m).into())
+}
+/// Large files go to the temporary folder in groups of about this size.
+const COMPARED: u64 = 512 * 1024 * 1024;
+fn same_contents(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<bool> {
+    use std::io::{BufRead, BufReader};
+    let (a, b) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut files = [a, b].map(|file| BufReader::with_capacity(256 * 1024, file));
+    loop {
+        let [a, b] = &mut files;
+        let (left, right) = (a.fill_buf()?, b.fill_buf()?);
+        let n = left.len().min(right.len());
+        if n == 0 {
+            return Ok(left.len() == right.len());
+        }
+        if left[..n] != right[..n] {
+            return Ok(false);
+        }
+        a.consume(n);
+        b.consume(n);
+    }
 }
 impl Transaction<'_> {
     /// Staged paths whose index and disk versions are the incoming commit's.
@@ -63,7 +86,9 @@ impl Transaction<'_> {
             !s.features.skipped.contains(path) && !s.features.assumed_changes.contains(path)
         });
         // A filter or line ending rule can store less than the file holds.
-        // Status calls such a file unmodified. Compare its actual bytes.
+        // Status calls such a file unmodified. Compare its actual bytes. Only
+        // regular files have any, and one other name would stop the whole
+        // comparison.
         let converted: Vec<_> = paths
             .iter()
             .filter(|path| {
@@ -71,10 +96,7 @@ impl Transaction<'_> {
                 (s.features.autocrlf || s.features.converted.contains(path))
                     // Git LFS keeps the full contents in its own store.
                     && !(s.features.lfs_available && s.features.large_files.contains(path))
-                    && !self
-                        .root()
-                        .join(OsStr::from_bytes(path.bytes()))
-                        .is_symlink()
+                    && !self.disk(path).is_symlink()
             })
             .cloned()
             .collect();
@@ -84,14 +106,107 @@ impl Transaction<'_> {
                 stamps.insert(path.clone(), seen);
             }
         }
-        let exact = self.stored_exactly(&converted).await?;
+        let regular = |path: &&RepoPath| {
+            stamps.contains_key(*path)
+                && self
+                    .disk(path)
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file())
+        };
+        let regular: Vec<_> = converted.iter().filter(regular).cloned().collect();
+        let mut kept = self.stored_exactly(&regular).await?;
+        let other: Vec<_> = regular.iter().filter(|p| !kept.contains(*p)).collect();
+        kept.extend(self.restored_exactly(&other).await?);
         for path in converted {
-            if !exact.contains(&path) || !stamps.contains_key(&path) {
+            if !kept.contains(&path) {
                 paths.remove(&path);
                 stamps.remove(&path);
             }
         }
         Ok(Unchanged { paths, stamps })
+    }
+
+    /// Git clears the staged changes of a repeated step and applies its commit
+    /// again. That is only the same if they are exactly what Git staged.
+    async fn repeated_step(&self, tip: &Oid) -> Result<super::stage::PreparedTree> {
+        let s = &self.plan.expected;
+        // A commit made by hand would end the plan that Arbor started.
+        let changed = if self.store.pending_replay(&s.repo)?.is_some() {
+            "The staged files differ from the commit that Git applies again, and Continue would leave your changes out. Put them aside with git stash, then choose Continue."
+        } else {
+            "The staged files differ from the commit that Git applies again, and Continue would leave your changes out. Commit them with Git or put them aside with git stash, then choose Continue."
+        };
+        let commit = s
+            .sequence_commit
+            .as_ref()
+            .context("Missing stopped commit.")?;
+        let parents = self.commit_headers(commit).await?.parents;
+        let base = parents.first().context(changed)?;
+        let expected = self
+            .git
+            .integration_forecast(&s.repo, base, tip, commit, &self.token)
+            .await?;
+        let staged = self.prepare_tree().await?;
+        ensure!(
+            expected.conflicts.is_empty() && expected.tree == staged.id,
+            "{changed}"
+        );
+        Ok(staged)
+    }
+    fn disk(&self, path: &RepoPath) -> std::path::PathBuf {
+        self.root().join(OsStr::from_bytes(path.bytes()))
+    }
+    /// The files Git would write again exactly as they are on disk, such as
+    /// one with converted line endings.
+    async fn restored_exactly(
+        &self,
+        paths: &[&RepoPath],
+    ) -> Result<std::collections::BTreeSet<RepoPath>> {
+        let mut same = std::collections::BTreeSet::new();
+        let mut rest = paths.iter().peekable();
+        while rest.peek().is_some() {
+            let mut group = Vec::new();
+            let mut size = 0;
+            while size < COMPARED
+                && let Some(path) = rest.next()
+            {
+                size += self.disk(path).symlink_metadata().map_or(0, |m| m.len());
+                group.push(*path);
+            }
+            let folder = tempfile::Builder::new()
+                .prefix("arbor-compare-")
+                .tempdir()?;
+            let mut prefix = std::ffi::OsString::from("--prefix=");
+            prefix.push(folder.path());
+            prefix.push("/");
+            let args = [
+                "checkout-index".as_ref(),
+                "-z".as_ref(),
+                "--stdin".as_ref(),
+                &*prefix,
+            ];
+            let args: [&OsStr; 4] = args;
+            let mut input = Vec::new();
+            for path in &group {
+                input.extend_from_slice(path.bytes());
+                input.push(0);
+            }
+            // A file that Git could not write here is missing, and gets a copy.
+            let _ = self
+                .git
+                .run(self.root(), &args, &input, &self.token, MIB, true)
+                .await;
+            for path in group {
+                ensure!(!self.token.canceled(), "Canceled");
+                let written = folder.path().join(OsStr::from_bytes(path.bytes()));
+                if written.symlink_metadata().is_ok_and(|m| m.is_file())
+                    && same_contents(&written, &self.disk(path)).unwrap_or(false)
+                {
+                    same.insert(path.clone());
+                }
+            }
+        }
+        Ok(same)
     }
 
     /// The files whose bytes on disk are the staged object, unconverted.
@@ -125,7 +240,7 @@ impl Transaction<'_> {
                 .await?
                 .success()
         };
-        // On any failure keep a copy, as before.
+        // On any failure compare them in the other way.
         let (Ok(disk), Ok(index)) = (
             run(
                 &["hash-object", "--no-filters", "--stdin-paths"],
@@ -177,11 +292,31 @@ impl Transaction<'_> {
                 "Finish this multi-parent or custom-message merge with Git."
             );
         }
+        // Git refuses to continue while the changes of a repeated step are
+        // still staged. Clear them, with the same care as Skip. It then
+        // applies the step again.
+        let again = step == &Integration::Continue
+            && s.step_repeats()
+            && s.status.changes.iter().any(|c| c.side == Side::Staged);
+        let mut repeated = None;
         let mut replay = if op == Operation::Rebase && !starting {
             self.resume_replay(step).await?
         } else {
             None
         };
+        // Git makes this commit from the index. Remember the tree until the
+        // whole rebase is verified, perhaps after more pauses.
+        if step == &Integration::Continue
+            && !again
+            && let Some(plan) = &mut replay
+            && s.status.changes.iter().any(|c| c.side == Side::Staged)
+            && let Some(row) = plan
+                .rows
+                .iter_mut()
+                .find(|row| Some(&row.source) == s.sequence_commit.as_ref())
+        {
+            row.rewritten = Some(self.prepare_tree().await?.id);
+        }
         let mut args = match step {
             Integration::Merge(approved) => {
                 let id = &approved.target;
@@ -261,7 +396,12 @@ impl Transaction<'_> {
                             !s.status.changes.iter().any(|c| c.side == Side::Conflict),
                             "Resolve all conflicts first."
                         );
-                        "--continue"
+                        if again {
+                            repeated = Some(Box::pin(self.repeated_step(tip)).await?);
+                            "--skip"
+                        } else {
+                            "--continue"
+                        }
                     }
                     Integration::Skip => {
                         ensure!(
@@ -273,29 +413,65 @@ impl Transaction<'_> {
                     _ => "--abort",
                 };
                 if op == Operation::Rebase {
+                    let step = if again { &Integration::Skip } else { step };
                     destinations = Box::pin(self.paused_destinations(step, tip)).await?;
                 }
                 if flag != "--continue" {
+                    // The commit that Git goes back to decides what happens to
+                    // a folder. A conflict can list the submodule alone.
+                    let back = s
+                        .rebase_stop
+                        .as_ref()
+                        .filter(|_| op == Operation::Rebase && flag == "--abort")
+                        .and_then(|stop| stop.original.as_ref())
+                        .unwrap_or(tip);
+                    self.keep_modules(back).await?;
+                    // Git leaves the folder of a submodule alone if that is
+                    // what the path stays. It only changes which commit the
+                    // index names. A file or link there is another matter.
+                    let stays = |c: &arbor_domain::Change| {
+                        c.submodule
+                            && c.modes.stays_module()
+                            && files::module_place(&s.repo, &c.path)
+                    };
+                    // Its folder is untracked while the index does not name it.
+                    let left_alone = |c: &arbor_domain::Change| {
+                        let path = c.path.bytes();
+                        let path = path.strip_suffix(b"/").unwrap_or(path);
+                        stays(c)
+                            || c.code == b'?'
+                                && (destinations.adds_module(path)
+                                    || s.status.changes.iter().any(|other| {
+                                        // A moved submodule leaves its folder at
+                                        // the old name.
+                                        let old = other.original.as_ref();
+                                        other.side == Side::Staged
+                                            && other.submodule
+                                            && other.modes.stays_module()
+                                            && (other.path.bytes() == path
+                                                || old.is_some_and(|old| old.bytes() == path))
+                                    }))
+                    };
+                    let changes = || s.status.changes.iter().filter(|c| !left_alone(c));
+                    if let Some(c) =
+                        changes().find(|c| c.submodule && c.code != b'?' && c.side != Side::Staged)
+                    {
+                        bail!(
+                            "{} is a submodule on one side and something else on the other. Finish this step with Git, which can replace its folder.",
+                            c.path.display()
+                        );
+                    }
                     ensure!(
-                        !s.status
-                            .changes
-                            .iter()
-                            .any(|c| c.side == Side::Unstaged || c.submodule),
+                        !changes().any(|c| c.side == Side::Unstaged),
                         "Protect unstaged or untracked changes outside Arbor before continuing."
                     );
                     // Git also restores the old name of a rename. Status omits
                     // an ignored file which took that name during the pause.
-                    let paths: std::collections::BTreeSet<_> = s
-                        .status
-                        .changes
-                        .iter()
+                    let paths: std::collections::BTreeSet<_> = changes()
                         .flat_map(arbor_domain::Change::affected_paths)
                         .collect();
                     // Names with no index entry. Any file there is untracked.
-                    let vacated: std::collections::BTreeSet<_> = s
-                        .status
-                        .changes
-                        .iter()
+                    let vacated: std::collections::BTreeSet<_> = changes()
                         .filter(|c| c.side == Side::Staged)
                         .filter_map(|c| match c.code {
                             b'D' => Some(&c.path),
@@ -310,7 +486,16 @@ impl Transaction<'_> {
                     for path in &paths {
                         if let Some(name) = files::blocker(&s.repo, path)? {
                             blockers.push(((*path).clone(), name.clone()));
-                            if !paths.contains(&name) || vacated.contains(&name) {
+                            // The incoming file may differ from the folder only
+                            // by letter case.
+                            let entry = |path| files::entry_identity(&s.repo, path).ok().flatten();
+                            let listed = paths.contains(&name)
+                                || paths.iter().any(|path| {
+                                    !vacated.contains(path)
+                                        && path.bytes().eq_ignore_ascii_case(name.bytes())
+                                        && entry(path).is_some_and(|id| Some(id) == entry(&name))
+                                });
+                            if !listed || vacated.contains(&name) {
                                 taken.insert(name);
                             }
                         }
@@ -427,6 +612,11 @@ impl Transaction<'_> {
         let plan = self.plan;
         let check_paths = || {
             if let Some(forecast) = forecast {
+                for path in &forecast.retyped {
+                    if s.features.modules.contains_key(path) {
+                        files::ensure_empty_module(&s.repo, path)?;
+                    }
+                }
                 forecast::check_paths(
                     &s.repo,
                     plan.action.title(),
@@ -446,7 +636,7 @@ impl Transaction<'_> {
         self.ready_checked(|| {
             check_paths()?;
             files::check_folders(&s.repo, step.title(), &plan.cancel, &folders, &listed)?;
-            if let Some(tree) = &approved_tree {
+            for tree in approved_tree.iter().chain(&repeated) {
                 tree.check(&s.repo)?;
             }
             for (path, name) in &blockers {
@@ -489,7 +679,7 @@ impl Transaction<'_> {
             && step != &Integration::Abort
         {
             args.splice(0..0, super::rebase::MESSAGE_SETTINGS);
-            if step == &Integration::Continue {
+            if step == &Integration::Continue && !again {
                 let source = s
                     .sequence_commit
                     .as_ref()
@@ -575,6 +765,10 @@ impl Transaction<'_> {
             if after.operation == Operation::Rebase
                 && let Some(plan) = replay.take()
             {
+                if after.step_repeats() && after.sequence_commit == s.sequence_commit {
+                    self.pause_replay(plan, &after)?;
+                    return Ok("Rebase paused. Git still could not make this commit. Check signing and files in its way, then choose Continue to try it again.".into());
+                }
                 ensure!(
                     after.sequence_commit != s.sequence_commit
                         || after.sequence_step != s.sequence_step,

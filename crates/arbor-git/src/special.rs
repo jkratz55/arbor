@@ -341,7 +341,8 @@ impl Runner {
                 };
                 let process = read("filter.lfs.process").await?;
                 let supported = match process.trim_ascii() {
-                    b"git-lfs filter-process" => true,
+                    // Its clean side stores the contents all the same.
+                    b"git-lfs filter-process" | b"git-lfs filter-process --skip" => true,
                     b"" => read("filter.lfs.clean").await?.trim_ascii() == b"git-lfs clean -- %f",
                     _ => false,
                 };

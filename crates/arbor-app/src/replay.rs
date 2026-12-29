@@ -10,6 +10,8 @@ pub struct ReplayRow {
     pub message_check: [u8; 32],
     pub skipped: bool,
     pub adapted: bool,
+    /// The resulting commit. During a pause, the staged tree that the user
+    /// approved for a step with a conflict.
     pub rewritten: Option<Oid>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]

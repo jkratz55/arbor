@@ -166,7 +166,13 @@ impl Transaction<'_> {
         let after = self.current().await?;
         if after.operation == Operation::Rebase {
             self.pause_replay(replay, &after)?;
-            return Ok("Rebase paused. Inspect the stopped commit and any conflicts.".into());
+            return Ok(if after.continue_allowed() {
+                // Nothing conflicts, so something else stopped the commit.
+                "Rebase paused. Git could not make this commit. Check signing and files in its way, then choose Continue to try it again."
+            } else {
+                "Rebase paused. Inspect the stopped commit and any conflicts."
+            }
+            .into());
         }
         outcome.context("Rebase failed. Verify the generated todo and Git editor settings.")?;
         ensure!(

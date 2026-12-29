@@ -29,6 +29,31 @@ pub(super) fn fold(path: &[u8], key: &mut Vec<u8>) {
     }
 }
 
+pub(super) fn same(a: &[u8], b: &[u8]) -> bool {
+    let (mut x, mut y) = (Vec::new(), Vec::new());
+    fold(a, &mut x);
+    fold(b, &mut y);
+    x == y
+}
+
+/// The part of a listed ref whose spelling a new one would silently take over,
+/// since both would use the same file or folder.
+pub(super) fn respelled<'a>(new: &[u8], listed: &'a [u8]) -> Option<&'a [u8]> {
+    let ends = |name: &[u8]| -> Vec<usize> {
+        let slashes = name.iter().enumerate().filter(|(_, b)| **b == b'/');
+        slashes.map(|(i, _)| i).chain([name.len()]).collect()
+    };
+    for (a, b) in ends(new).into_iter().zip(ends(listed)) {
+        if !same(&new[..a], &listed[..b]) {
+            return None;
+        }
+        if new[..a] != listed[..b] {
+            return Some(&listed[..b]);
+        }
+    }
+    None
+}
+
 impl Names {
     pub(super) fn new(status: &Status) -> Result<Self> {
         let mut names = Self::default();

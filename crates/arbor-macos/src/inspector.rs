@@ -523,6 +523,7 @@ impl Window {
     pub fn open_scope(&mut self, scope: Scope, s: Arc<Snapshot>) {
         self.begin_navigation();
         self.remember();
+        self.work.forget_commit();
         self.work.selected_commit = if scope == Scope::All {
             None
         } else {

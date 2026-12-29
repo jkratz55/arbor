@@ -151,6 +151,8 @@ const MISMATCH: &str = "This checkout contains local, nested, filtered or specia
 // Compare the entries observed before reading file contents with a second
 // descriptor-relative pass after Git has rechecked branch occupancy. Atime
 // is deliberately excluded because our own reads can update it.
+/// Git's file watcher writes here whenever anybody looks at the worktree.
+const WATCHER: [&[u8]; 2] = [b"fsmonitor--daemon", b"fsmonitor--daemon.ipc"];
 #[derive(Default)]
 pub(crate) struct Stamps(BTreeMap<Vec<u8>, blake3::Hash>);
 impl Stamps {
@@ -159,6 +161,7 @@ impl Stamps {
         dir: &fs::File,
         prefix: &mut Vec<u8>,
         token: &Cancellation,
+        admin: bool,
     ) -> Result<()> {
         let before = stamp(&unix::fstat(dir)?);
         for entry in Dir::read_from(dir)? {
@@ -170,6 +173,10 @@ impl Stamps {
             }
             let start = prefix.len();
             prefix.extend_from_slice(name.to_bytes());
+            if admin && WATCHER.contains(&prefix.as_slice()) {
+                prefix.truncate(start);
+                continue;
+            }
             let stat = unix::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
             ensure!(
                 self.0.remove(prefix.as_slice()) == Some(stamp(&stat)),
@@ -184,7 +191,7 @@ impl Stamps {
                 )?);
                 ensure!(stamp(&unix::fstat(&child)?) == stamp(&stat), MISMATCH);
                 prefix.push(b'/');
-                self.check_dir(&child, prefix, token)?;
+                self.check_dir(&child, prefix, token, admin)?;
             }
             prefix.truncate(start);
         }
@@ -215,7 +222,7 @@ impl Stamps {
                 self.0.remove(&Vec::new()) == Some(stamp(&unix::fstat(&dir)?)),
                 MISMATCH
             );
-            self.check_dir(&dir, &mut Vec::new(), &token)?;
+            self.check_dir(&dir, &mut Vec::new(), &token, admin)?;
             ensure!(self.0.is_empty(), MISMATCH);
             verify(&other)
         })
@@ -381,6 +388,44 @@ fn admin_dir(
                     }
                 }
             }
+            // Reftable keeps HEAD and its log here. Git checks for other refs.
+            b"reftable" => {
+                ensure!(kind == FileType::Directory, PRIVATE);
+                let flags = READ | OFlags::DIRECTORY;
+                let tables = fs::File::from(unix::openat(dir, name, flags, Mode::empty())?);
+                for table in Dir::read_from(&tables)? {
+                    let table = table?;
+                    let name = table.file_name();
+                    if matches!(name.to_bytes(), b"." | b"..") {
+                        continue;
+                    }
+                    let stat = unix::statat(&tables, name, AtFlags::SYMLINK_NOFOLLOW)?;
+                    ensure!(
+                        FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+                            && (name.to_bytes() == b"tables.list"
+                                || name.to_bytes().ends_with(b".ref")),
+                        PRIVATE
+                    );
+                    let path = [path.as_slice(), b"/", name.to_bytes()].concat();
+                    stamps.0.insert(path, stamp(&stat));
+                }
+            }
+            // A placeholder for tools that expect loose refs.
+            b"refs/heads" => {
+                ensure!(
+                    kind == FileType::RegularFile && stamps.0.contains_key(b"refs".as_slice()),
+                    PRIVATE
+                );
+            }
+            // The watcher ends once the worktree is gone.
+            b"fsmonitor--daemon" => {
+                ensure!(kind == FileType::Directory, PRIVATE);
+                stamps.0.remove(&path);
+            }
+            b"fsmonitor--daemon.ipc" => {
+                ensure!(kind == FileType::Socket, PRIVATE);
+                stamps.0.remove(&path);
+            }
             _ => bail!(PRIVATE),
         }
     }
@@ -396,7 +441,31 @@ pub(crate) async fn administration(
     token: &Cancellation,
 ) -> Result<Stamps> {
     let repo = other.clone();
-    let head = [b"ref: refs/heads/".as_slice(), branch, b"\n"].concat();
+    let tables = other.common.canonical.join("reftable").is_dir();
+    let head = if tables {
+        let now = git
+            .read(&other.root.canonical, &["symbolic-ref", "HEAD"], token)
+            .await?;
+        let private = [
+            "for-each-ref",
+            "--count=1",
+            "--format=%(refname)",
+            "refs/worktree",
+            "refs/bisect",
+            "refs/rewritten",
+        ];
+        ensure!(
+            now.trim_ascii_end() == [b"refs/heads/".as_slice(), branch].concat()
+                && git
+                    .read(&other.root.canonical, &private, token)
+                    .await?
+                    .is_empty(),
+            PRIVATE
+        );
+        b"ref: refs/heads/.invalid\n".to_vec()
+    } else {
+        [b"ref: refs/heads/".as_slice(), branch, b"\n"].concat()
+    };
     let (stamps, message) = tokio::task::spawn_blocking(move || -> Result<_> {
         verify(&repo)?;
         let admin = &repo.git_dir.canonical;
@@ -422,7 +491,9 @@ pub(crate) async fn administration(
         file.take(head.len() as u64 + 1)
             .read_to_end(&mut contents)?;
         ensure!(
-            contents == head
+            // HEAD can spell the branch differently. The caller has checked
+            // which one it is.
+            crate::aliases::same(&contents, &head)
                 && crate::pointer(&admin.join("gitdir"), b"")?.canonicalize()?
                     == repo.root.canonical.join(".git"),
             PRIVATE

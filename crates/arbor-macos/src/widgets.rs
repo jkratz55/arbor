@@ -230,6 +230,29 @@ pub(super) fn code_rows(style: &NSMutableParagraphStyle, prefix: usize) {
     style.setDefaultTabInterval(4. * column);
     style.setBaseWritingDirection(NSWritingDirection::LeftToRight);
 }
+/// Typed and pasted text takes its style from the text beside it, or from the
+/// typing attributes. Set both, or its tabs would not line up.
+pub(super) fn code_style(view: &NSTextView) {
+    use objc2_foundation::NSMutableCopying;
+    let rows = NSMutableParagraphStyle::new();
+    code_rows(&rows, 0);
+    view.setDefaultParagraphStyle(Some(&rows));
+    let typing = view.typingAttributes().mutableCopy();
+    // SAFETY: the key takes a paragraph style, and the range covers the text
+    // this view owns on the main thread.
+    unsafe {
+        typing.setObject_forKey(
+            &rows,
+            ProtocolObject::from_ref(NSParagraphStyleAttributeName),
+        );
+        view.setTypingAttributes(&typing);
+        if let Some(storage) = view.textStorage() {
+            let all = NSRange::new(0, storage.length());
+            storage.addAttribute_value_range(NSParagraphStyleAttributeName, &rows, all);
+        }
+    }
+}
+
 /// Names on disk can hold characters that hide or reorder the text around them.
 pub(super) fn folder_name(repo: &arbor_domain::Checkout) -> String {
     use std::os::unix::ffi::OsStrExt;

@@ -84,6 +84,7 @@ impl<'a> Pane<'a> {
         if let Some(bytes) = self.bytes.filter(|b| !b.is_empty()) {
             let text = editor(&card, content, FIXED, false, self.title);
             text.setString(&ns(&preview(bytes)));
+            code_style(&text);
         } else {
             let missing = view(content);
             card.addSubview(&missing);

@@ -370,6 +370,9 @@ impl Window {
                 alert.runModal();
             }
         }
+        if r.verified && matches!(r.action, "Amend" | "Merge") {
+            self.work.unsent = None;
+        }
         if let Some(id) = r.committed {
             self.work.committed = Some(id);
         }

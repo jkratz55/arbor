@@ -162,6 +162,32 @@ impl Runner {
             }
             result.push(item)
         }
+        // A worktree can spell its branch differently from the file that holds
+        // it, on a disk that ignores letter case.
+        let branches = self
+            .read(
+                &repo.root.canonical,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname:lstrip=2)%00%(objectname)",
+                    "refs/heads/",
+                ],
+                token,
+            )
+            .await?;
+        let branches: Vec<_> = branches
+            .split(|b| *b == b'\n')
+            .filter_map(|row| {
+                let end = row.iter().position(|b| *b == 0)?;
+                Some((&row[..end], &row[end + 1..]))
+            })
+            .collect();
+        for item in &mut result {
+            if let (Some(name), Some(tip)) = (&mut item.local_branch, &item.head) {
+                crate::stored_spelling(name, tip, &branches);
+                item.branch = display_bytes(name);
+            }
+        }
         Ok(result)
     }
     pub async fn stashes(&self, repo: &Checkout, token: &Cancellation) -> Result<Vec<Stash>> {
@@ -281,6 +307,7 @@ impl Transaction<'_> {
                                 .any(|tree| tree.local_branch.as_deref() == Some(name.as_bytes())),
                         "The selected branch changed or is already in use."
                     );
+                    self.ensure_distinct(name).await?;
                     self.ready().await?;
                     let args: [&OsStr; 6] = [
                         "--no-replace-objects".as_ref(),
@@ -296,6 +323,7 @@ impl Transaction<'_> {
                         !s.refs.iter().any(|r| r.name == branch.as_bytes()),
                         "Choose an unused branch name."
                     );
+                    self.ensure_own_spelling(&branch).await?;
                     self.ready().await?;
                     let args: [&OsStr; 9] = [
                         "--no-replace-objects".as_ref(),

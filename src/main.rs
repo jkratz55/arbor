@@ -81,6 +81,8 @@ fn view_probe() {
             }
         } else if name == "stage" {
             f.git(&["add", "many"]);
+        } else if name == "unstage" {
+            f.git(&["reset", "--quiet"]);
         } else if name == "drop side" {
             f.git(&["branch", "-D", "side"]);
         } else if name == "commit" {

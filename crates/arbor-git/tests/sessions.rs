@@ -1424,7 +1424,7 @@ fn slow_checkout() -> Fixture {
     let filter = f.home().join("clean.sh");
     fs::write(
         &filter,
-        "#!/bin/sh\nif [ -e \"$HOME/slow\" ]; then\n: > \"$HOME/busy\"\nsleep 3\nrm -f \"$HOME/busy\"\nfi\ncat\n",
+        "#!/bin/sh\ncd \"${0%/*}\"\nif [ -e slow ]; then\n: > busy\nsleep 3\nrm -f busy\nfi\ncat\n",
     )
     .unwrap();
     fs::set_permissions(&filter, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1509,11 +1509,7 @@ fn a_write_from_any_window_ends_the_hidden_refresh() {
     let (mut second, _) = opened(&service, &f.root);
     let s = status(&mut first, &repo);
     // Status has ended, so this is the refresh that nobody asked for.
-    let start = Instant::now();
-    while !f.home().join("busy").exists() {
-        assert!(start.elapsed() < Duration::from_secs(5), "never started");
-        sleep(Duration::from_millis(10));
-    }
+    started(&f);
     fs::remove_file(f.home().join("slow")).unwrap();
     let start = Instant::now();
     let branch = Action::Branch {
@@ -1525,4 +1521,123 @@ fn a_write_from_any_window_ends_the_hidden_refresh() {
     event(&mut second, Slot::Write).unwrap();
     let took = start.elapsed();
     assert!(took < Duration::from_millis(1800), "{took:?}");
+}
+
+fn started(f: &Fixture) {
+    let start = Instant::now();
+    while !f.home().join("busy").exists() {
+        assert!(start.elapsed() < Duration::from_secs(8), "never started");
+        sleep(Duration::from_millis(10));
+    }
+}
+
+/// Git leaves an index alone that changed while it compared the files.
+#[test]
+fn a_hidden_refresh_is_repeated_if_the_index_changed_meanwhile() {
+    let f = slow_checkout();
+    let store = Database::open(&f.home().join("store")).unwrap();
+    let service = Service::new(Runner::isolated(f.home()).unwrap(), store).unwrap();
+    let (mut session, repo) = opened(&service, &f.root);
+    status(&mut session, &repo);
+    started(&f);
+    f.write("note", "two\n");
+    f.git(&["add", "note"]);
+    // Two more comparisons of three seconds, then nothing is left to save.
+    let start = Instant::now();
+    loop {
+        let index = fs::read(f.root.join(".git/index")).unwrap();
+        sleep(Duration::from_secs(4));
+        if index == fs::read(f.root.join(".git/index")).unwrap() && !f.home().join("busy").exists()
+        {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20));
+    }
+    let start = Instant::now();
+    status(&mut session, &repo);
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(2), "{took:?}");
+}
+
+/// Hidden work in some windows must not hold up what others show.
+#[test]
+fn hidden_refreshes_leave_other_windows_alone() {
+    let slow: Vec<_> = (0..3).map(|_| slow_checkout()).collect();
+    let quick = Fixture::mixed("sha1");
+    let store = Database::open(&quick.home().join("store")).unwrap();
+    let service = Service::new(Runner::isolated(quick.home()).unwrap(), store).unwrap();
+    let mut windows: Vec<_> = slow.iter().map(|f| opened(&service, &f.root)).collect();
+    let (mut other, repo) = opened(&service, &quick.root);
+    for (session, repo) in &mut windows {
+        session.request(Query::Status(repo.clone()));
+    }
+    for (session, _) in &mut windows {
+        event(session, Slot::Status).unwrap();
+    }
+    let start = Instant::now();
+    while !slow.iter().any(|f| f.home().join("busy").exists()) {
+        assert!(start.elapsed() < Duration::from_secs(5), "never started");
+        sleep(Duration::from_millis(10));
+    }
+    let start = Instant::now();
+    status(&mut other, &repo);
+    let took = start.elapsed();
+    assert!(took < Duration::from_millis(1500), "{took:?}");
+}
+
+/// One checkout waits for its turn when its window closes.
+#[test]
+fn a_closed_window_ends_a_hidden_refresh_that_has_not_started() {
+    let slow: Vec<_> = (0..2).map(|_| slow_checkout()).collect();
+    let store = Database::open(&slow[0].home().join("store")).unwrap();
+    let service = Service::new(Runner::isolated(slow[0].home()).unwrap(), store).unwrap();
+    let mut windows: Vec<_> = slow.iter().map(|f| opened(&service, &f.root)).collect();
+    for (session, repo) in &mut windows {
+        session.request(Query::Status(repo.clone()));
+    }
+    for (session, _) in &mut windows {
+        event(session, Slot::Status).unwrap();
+    }
+    let busy = |i: usize| slow[i].home().join("busy").exists();
+    let start = Instant::now();
+    while !busy(0) && !busy(1) {
+        assert!(start.elapsed() < Duration::from_secs(5), "never started");
+        sleep(Duration::from_millis(10));
+    }
+    let waiting = usize::from(busy(0));
+    let index = || fs::read(slow[waiting].root.join(".git/index")).unwrap();
+    let before = index();
+    drop(windows.remove(waiting));
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        assert!(!busy(waiting), "read a closed checkout");
+        sleep(Duration::from_millis(20));
+    }
+    assert!(index() == before);
+}
+
+/// Nothing would start the search again if the write failed.
+#[test]
+fn a_search_goes_on_when_a_write_starts() {
+    let f = Fixture::linear();
+    let store = Database::open(&f.home().join("store")).unwrap();
+    let service = Service::new(Runner::isolated(f.home()).unwrap(), store).unwrap();
+    let (mut session, repo) = opened(&service, &f.root);
+    let s = status(&mut session, &repo);
+    let tips = s.status.head.iter().filter_map(|h| h.oid().cloned());
+    session.request(Query::History(repo, tips.collect(), 0, String::new()));
+    let branch = Action::Branch {
+        name: "beside-a-search".into(),
+        start: None,
+        switch: false,
+    };
+    session.request(Query::Write(Plan::new(s, branch)));
+    assert!(session.pending(Slot::History) && session.pending(Slot::Write));
+    let mut answered = Vec::new();
+    while answered.len() < 2 {
+        let (slot, answer) = wait(|| session.poll());
+        assert!(answer.is_ok());
+        answered.push(slot);
+    }
+    assert!(answered.contains(&Slot::History) && answered.contains(&Slot::Write));
 }

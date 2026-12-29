@@ -15,10 +15,15 @@ fn joining(c: char) -> bool {
             | '\u{f00}'..='\u{109f}'
             | '\u{1780}'..='\u{18af}'
             | '\u{1a20}'..='\u{1bff}'
-            | '\u{a840}'..='\u{a87f}'
+            | '\u{a800}'..='\u{a8df}'
             | '\u{a980}'..='\u{a9df}'
+            | '\u{aae0}'..='\u{aaff}'
+            | '\u{abc0}'..='\u{abff}'
             | '\u{fb50}'..='\u{fdff}'
             | '\u{fe70}'..='\u{fefc}'
+            | '\u{10d00}'..='\u{10d3f}'
+            | '\u{11000}'..='\u{11fff}'
+            | '\u{1e900}'..='\u{1e95f}'
     )
 }
 
@@ -32,8 +37,15 @@ fn expected_joiner(c: char, before: Option<char>, after: Option<char>) -> bool {
         // A Persian suffix on a Latin word or a number.
         return c == '\u{200c}' && before.is_ascii_alphanumeric() && after.is_some_and(joining);
     }
-    after.is_none_or(|c| !c.is_ascii())
-        || joining(before) && after.is_some_and(|c| !c.is_ascii_alphanumeric() && c != '_')
+    if before.is_whitespace() {
+        return false;
+    }
+    match after {
+        Some(c) if !c.is_ascii() && !c.is_whitespace() => true,
+        Some(c) if c.is_ascii_alphanumeric() || c == '_' => false,
+        // The end of a word, also without the line break that a diff removes.
+        _ => joining(before),
+    }
 }
 
 /// Scripts written without spaces mark word breaks with U+200B.
@@ -177,6 +189,8 @@ mod tests {
             ("user\u{200c}é()", "user◌é()"),
             ("用户\u{200d}(x)", "用户◌(x)"),
             ("имя\u{200c}_id", "имя◌_id"),
+            ("import clé\u{200c}", "import clé◌"),
+            ("a\u{a0}\u{200c}é", "a\u{a0}◌é"),
             ("ไทย\u{200b}x", "ไทย◌x"),
             ("// ok ✨\u{e0041}\u{e0042}", "// ok ✨🏷🏷"),
             ("🏴\u{e0067}x\u{e0067}", "🏴\u{e0067}x🏷"),
@@ -208,6 +222,8 @@ mod tests {
             "فایل PDF\u{200c}ها دهه 90\u{200c}ها",
             "ಕಂಪ್ಯೂಟರ್\u{200c} ಬಳಕೆ",
             "ఇంటర్నెట్\u{200c}.",
+            "ಬಳಕೆ\u{200c}",
+            "\u{abc0}\u{abed}\u{200c} \u{abc0}",
             "അവന്\u{200d} വന്നു",
             "ភាសា\u{200b}ខ្មែរ",
             "ภาษา\u{200b}ไทย",

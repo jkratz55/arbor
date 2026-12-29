@@ -100,7 +100,7 @@ pub(super) fn select_rows(table: &NSTableView, rows: &[usize]) {
     table.selectRowIndexes_byExtendingSelection(&set, false);
     table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(*current), true);
 }
-fn selected_rows(table: &NSTableView) -> Vec<usize> {
+pub(super) fn selected_rows(table: &NSTableView) -> Vec<usize> {
     let set = table.selectedRowIndexes();
     let current = table.selectedRow();
     let mut rows = Vec::new();
@@ -255,16 +255,15 @@ impl Window {
             review: w.review,
             // After a commit the list, not the emptied summary, takes over.
             // Someone writing a message keeps the keyboard even if Review
-            // closes because the index changed.
+            // closes because the index changed. Arrow keys walk through the
+            // branches of the sidebar, although each one is another scope.
             focus: self.active_pane().filter(|pane| {
-                !w.focus_edits && (same || matches!(pane, Pane::Summary(..) | Pane::Body(..)))
+                !w.focus_edits
+                    && (same
+                        || matches!(pane, Pane::Summary(..) | Pane::Body(..))
+                        || now.history && pane == &Pane::Refs)
             }),
-            // Another scope scrolls to its own branch.
-            sidebar: w
-                .refs
-                .as_ref()
-                .filter(|_| shown.is_some_and(|shown| shown.scope == now.scope))
-                .map(|refs| refs.table.visibleRect().origin),
+            sidebar: w.refs.as_ref().map(|refs| refs.table.visibleRect().origin),
             rows: files.map_or_else(Vec::new, |list| {
                 selected_rows(&list.table)
                     .into_iter()
@@ -309,11 +308,14 @@ impl Window {
             review: self.work.review,
             scope: self.work.scope.clone(),
         });
-        // A view that selects a branch of its own has already scrolled to it.
-        if let (Some(at), Some(refs)) = (kept.sidebar, &self.work.refs)
-            && (kept.same || refs.table.selectedRow() < 0)
-        {
+        // A row that was clicked must stay under the pointer. Move only if the
+        // branch of another view is out of sight.
+        if let (Some(at), Some(refs)) = (kept.sidebar, &self.work.refs) {
             refs.table.scrollPoint(at);
+            let row = refs.table.selectedRow();
+            if !kept.same && row >= 0 {
+                refs.table.scrollRowToVisible(row);
+            }
         }
         if !kept.same {
             self.restore_pane(kept.focus);
@@ -516,9 +518,49 @@ impl Window {
     }
     /// Redraw for a newer snapshot without moving the reader or the keyboard.
     /// Builds and editors can change the checkout every second.
+    /// After a write the old lists stay on screen without a snapshot. Typing
+    /// and clicks there are not sampled any more, but the next view must keep
+    /// them. What the write itself chose stands unless the user moved on.
+    fn adopt_input(&mut self) {
+        // That list has rows of its own, and its choice is already taken.
+        let previewed = std::mem::take(&mut self.work.previewed);
+        if self.snapshot.is_some() || self.stale_banner.is_some() || self.panel.is_some() {
+            return;
+        }
+        let typed = self
+            .work
+            .filter
+            .as_ref()
+            .map(|v| v.stringValue().to_string());
+        if let Some(typed) = typed.filter(|typed| *typed != self.work.sampled) {
+            self.work.query = typed;
+            self.work.restore_history = None;
+            self.work.unavailable_commit = None;
+            if self.work.history {
+                self.work.selected_commit = None;
+            }
+            return;
+        }
+        let Some(row) = self.files.as_ref().map(|v| v.table.selectedRow()) else {
+            return;
+        };
+        if previewed || row < 0 || self.selected < 0 || row == self.selected {
+            return;
+        }
+        if self.work.history {
+            if let Some(commit) = self.history_target().map(|c| c.id.clone()) {
+                self.work.selected_commit = Some(commit);
+                self.work.unavailable_commit = None;
+                self.work.restore_history = None;
+            }
+        } else if let Some(Some(change)) = self.work.rows.get(row as usize) {
+            self.work.current = Some(change.clone());
+        }
+    }
     pub(super) fn show_update(&mut self, s: Arc<Snapshot>) {
         // A click since the last tick counts.
         self.selection_changed();
+        self.adopt_input();
         self.show_changes(s);
         if !self.work.history {
             self.selection_changed();

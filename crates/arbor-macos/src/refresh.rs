@@ -906,6 +906,7 @@ impl Window {
 
     pub fn finish_preview(&mut self) {
         self.opening_at = None;
+        self.work.previewed = self.loading.is_some();
         if let Some(loading) = self.loading.take()
             && let Some(list) = &self.files
             && let Some(change) = loading

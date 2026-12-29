@@ -101,7 +101,12 @@ impl Window {
             self.submit(Action::Reference(op))
         }
     }
-    pub fn remote_editor(&mut self, s: Arc<Snapshot>, list: Vec<arbor_app::operations::Remote>) {
+    pub fn remote_editor(
+        &mut self,
+        s: Arc<Snapshot>,
+        list: Vec<arbor_app::operations::Remote>,
+        others: &[String],
+    ) {
         use ReferenceEdit::*;
         let mut choices = list
             .iter()
@@ -110,7 +115,14 @@ impl Window {
         choices.push("＋   Add Remote…".into());
         let Some(i) = choose(
             "Remotes",
-            "Adding or editing an address does not contact the server.",
+            &if others.is_empty() {
+                "Adding or editing an address does not contact the server.".to_owned()
+            } else {
+                format!(
+                    "Adding or editing an address does not contact the server.\n\nManage these with Git, since Arbor does not support their name or address: {}",
+                    others.join(", ")
+                )
+            },
             &choices,
             "Continue",
         ) else {
